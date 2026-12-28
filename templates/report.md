@@ -7,10 +7,8 @@
 | **Severity** | {{severity}} |
 | **CVSS** | {{cvss}} |
 | **CWE** | {{cwe}} |
-| **Status** | {{status}} |
 | **Date** | {{date}} |
 | **Researcher** | {{researcher}} |
-| **Bank patterns** | {{pattern_ids}} |
 
 ## Summary
 

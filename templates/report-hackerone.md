@@ -5,10 +5,8 @@
 - **Severity:** {{severity}}
 - **CVSS:** {{cvss}} (`{{cvss_vector}}`)
 - **CWE:** {{cwe}}
-- **Status:** {{status}}
 - **Date:** {{date}}
 - **Researcher:** {{researcher}}
-- **Bank patterns:** {{pattern_ids}}
 
 ## Summary
 

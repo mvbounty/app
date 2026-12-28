@@ -119,6 +119,7 @@ function normalizeJsonCredential(platform, raw) {
     const programId = firstText(raw.programId, raw.program_id);
     const targetId = firstText(raw.targetId, raw.target_id);
     const weaknessId = firstText(raw.weaknessId, raw.weakness_id);
+    const structuredScopeId = firstText(raw.structuredScopeId, raw.structured_scope_id);
     const vrtId = firstText(raw.vrtId, raw.vrt_id);
     const webhookUrl = firstText(raw.webhookUrl, raw.webhook_url);
     const baseUrl = firstText(raw.baseUrl, raw.base_url);
@@ -129,6 +130,7 @@ function normalizeJsonCredential(platform, raw) {
     if (programId) result.programId = programId;
     if (targetId) result.targetId = targetId;
     if (weaknessId) result.weaknessId = weaknessId;
+    if (structuredScopeId) result.structuredScopeId = structuredScopeId;
     if (vrtId) result.vrtId = vrtId;
     if (webhookUrl) result.webhookUrl = webhookUrl;
     if (baseUrl) result.baseUrl = baseUrl;
@@ -217,6 +219,14 @@ function resolveReportSeverity(report = {}) {
   return deriveSeverityFromCvss(report);
 }
 
+function stripMarkdownSection(markdown, heading) {
+  const re = new RegExp(`(?:^|\\n)##\\s+${heading}[ \\t]*\\n[\\s\\S]*?(?=\\n##\\s+|$)`, 'i');
+  return String(markdown ?? '')
+    .replace(re, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^\n+/, '');
+}
+
 function markdownSection(title, value) {
   if (value === undefined || value === null) return '';
   const text = Array.isArray(value)
@@ -251,13 +261,18 @@ export function hackerOneReportBody(report = {}, credentials = {}) {
   const attributes = {
     team_handle: credentials.teamHandle || report.program || '',
     title: report.title || '',
-    vulnerability_information: report.body || composeReportBody(report),
+    vulnerability_information: stripMarkdownSection(report.body || composeReportBody(report), 'Impact'),
     severity_rating: mapSeverityToHackerOne(resolveReportSeverity(report)),
   };
   const impact = toText(report.impact) || toText(report.summary) || 'Refer to the vulnerability information.';
   attributes.impact = impact;
   if (credentials.weaknessId !== undefined && credentials.weaknessId !== null && credentials.weaknessId !== '') {
     attributes.weakness_id = credentials.weaknessId;
+  }
+  const structuredScopeRaw = credentials.structuredScopeId ?? credentials.structured_scope_id ?? report.structured_scope_id ?? report.structuredScopeId;
+  if (structuredScopeRaw !== undefined && structuredScopeRaw !== null && String(structuredScopeRaw).trim() !== '') {
+    const numeric = Number(structuredScopeRaw);
+    attributes.structured_scope_id = Number.isInteger(numeric) ? numeric : structuredScopeRaw;
   }
   return attributes;
 }

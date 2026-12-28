@@ -6,10 +6,8 @@
 **CVSS:** {{cvss}}
 **CVSS Vector:** `{{cvss_vector}}`
 **CWE:** {{cwe}}
-**Status:** {{status}}
 **Date:** {{date}}
 **Researcher:** {{researcher}}
-**Bank patterns:** {{pattern_ids}}
 
 ## Description / Summary
 

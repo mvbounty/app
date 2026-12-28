@@ -91,7 +91,8 @@ test('hackerOneReportBody composes fields when body is missing', () => {
   assert.match(built.vulnerability_information, /## Asset/);
   assert.ok(built.vulnerability_information.includes(report.asset));
   assert.match(built.vulnerability_information, /## Steps to Reproduce/);
-  assert.match(built.vulnerability_information, /## Impact/);
+  assert.ok(!built.vulnerability_information.includes('## Impact'));
+  assert.equal(built.impact, report.impact);
   assert.match(built.vulnerability_information, /## Evidence/);
   assert.ok(built.vulnerability_information.includes(report.evidence));
   assert.match(built.vulnerability_information, /## Root Cause/);
@@ -662,4 +663,22 @@ test('Bugcrowd cvss_string falls back to report.cvss when it holds a vector', ()
     () => buildSubmissionPayload('webhook', report, { webhookUrl: 'ftp://hooks.example.test/x' }),
     /must be http/,
   );
+});
+
+test('hackerOneReportBody includes structured_scope_id when provided', () => {
+  const body = hackerOneReportBody(report, { teamHandle: 'acme', structuredScopeId: '1041203' });
+  assert.equal(body.structured_scope_id, 1041203);
+  const fromReport = hackerOneReportBody({ ...report, structured_scope_id: 42 }, {});
+  assert.equal(fromReport.structured_scope_id, 42);
+  const absent = hackerOneReportBody(report, {});
+  assert.ok(!('structured_scope_id' in absent));
+});
+
+test('hackerOneReportBody strips the ## Impact section from vulnerability_information', () => {
+  const body = '# Title\n\n## Summary\n\nSum\n\n## Impact\n\nDistinct impact text.\n\n## References\n\nref';
+  const attrs = hackerOneReportBody({ ...report, body, impact: 'Distinct impact text.' }, { teamHandle: 'acme' });
+  assert.ok(!attrs.vulnerability_information.includes('## Impact'));
+  assert.ok(attrs.vulnerability_information.includes('## Summary'));
+  assert.ok(attrs.vulnerability_information.includes('## References'));
+  assert.equal(attrs.impact, 'Distinct impact text.');
 });

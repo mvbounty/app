@@ -14,14 +14,18 @@ import { loadProgramArg } from './runtime.js';
 import { formatEvidence, loadRequests, redactEvidenceHeaders, replayRequest, saveEvidence } from './http-replay.js';
 import { matchScope } from './scope.js';
 import { crawlSite, enumerateSubdomains, extractEndpointsFromJs, parseOpenApi } from './recon.js';
-import { checkOnline, findDuplicates, loadCorpus } from './dedupe.js';
+import { checkOnline, checkOnlineKeenable, findDuplicates, loadCorpus } from './dedupe.js';
 import { runIdorCheck } from './idor.js';
 import { runRace } from './race.js';
 import { monitorReport, updateMonitor } from './monitor.js';
-import { PLATFORMS, submitReport } from './submit.js';
+import { PLATFORMS, parseCredentialText, submitReport } from './submit.js';
 import { isChromeAvailable, visitPage } from './browser.js';
 import { createProviders, providerStatus } from './providers/index.js';
 import { createLlmClient, isLlmConfigured, resolveLlmConfig } from './llm.js';
+import { formatScan, scanRepo } from './scan.js';
+import { draftFromFinding, findingsFromAudit, ledgerInputFromDraft, mergeTriage, selectFinding, triageFinding } from './triage.js';
+import { runPoc, runPocFile } from './poc.js';
+import { crawlAuto } from './crawl-auto.js';
 
 const ENV_FILE = path.join(REPO_ROOT, '.env');
 try {
@@ -30,6 +34,18 @@ try {
   // A malformed .env must not break the CLI; real env vars still work.
 }
 
+// Remote data (audit findings, crawled pages, API responses) is printed to a
+// terminal: strip C0 control characters except newline/tab so untrusted text
+// cannot inject ANSI escapes or overwrite lines.
+const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
+function safeText(value) {
+  return String(value ?? '').replace(CONTROL_CHARS, '?');
+}
+const rawConsoleLog = console.log.bind(console);
+const rawConsoleError = console.error.bind(console);
+console.log = (...args) => rawConsoleLog(...args.map((arg) => (typeof arg === 'string' ? safeText(arg) : arg)));
+console.error = (...args) => rawConsoleError(...args.map((arg) => (typeof arg === 'string' ? safeText(arg) : arg)));
+
 const OPTIONS = {
   bank: { type: 'string' },
   lang: { type: 'string' },
@@ -37,6 +53,7 @@ const OPTIONS = {
   category: { type: 'string' },
   top: { type: 'string' },
   'min-score': { type: 'string' },
+  'per-file': { type: 'string' },
   categories: { type: 'boolean', default: false },
   json: { type: 'boolean', default: false },
   // programs
@@ -66,6 +83,17 @@ const OPTIONS = {
   online: { type: 'boolean', default: false },
   threshold: { type: 'string' },
   input: { type: 'string' },
+  // triage / poc / submit credentials
+  finding: { type: 'string' },
+  job: { type: 'string' },
+  ai: { type: 'boolean', default: false },
+  ledger: { type: 'boolean', default: false },
+  researcher: { type: 'string' },
+  slug: { type: 'string' },
+  'from-report': { type: 'string' },
+  domain: { type: 'string' },
+  'allow-internet': { type: 'boolean', default: false },
+  'credentials-file': { type: 'string' },
   // ledger
   title: { type: 'string' },
   asset: { type: 'string' },
@@ -109,6 +137,9 @@ Banks
                              [--top 10] [--min-score 0.3] [--json]
   mvbounty show <pattern-id> [--json]
   mvbounty stats [--categories] [--json]
+  mvbounty scan <dir|file> [--lang go] [--category xss] [--bank bug|security|pack]
+                           [--top 25] [--per-file 3] [--min-score 0.25]
+                           [--max-files 300] [--exclude data,runbooks] [--out scan.json] [--json]
   mvbounty cvss <CVSS:3.1/AV:N/...> [--json]
 
 Programs (programs/<slug>.json)
@@ -125,10 +156,19 @@ Reports (templates/report*.md)
 Ledger (ledger.json)
   mvbounty ledger add --program <slug> --title ".." [--asset ..] [--severity High]
                       [--status submitted] [--bounty 0] [--report path] [--notes ..]
+  mvbounty ledger add --from-report <draft.json> [--status draft] [--report path]
   mvbounty ledger list [--status ..] [--program ..] [--json]
   mvbounty ledger set <id> [--status paid] [--bounty 500] [--notes ..]
   mvbounty ledger summary [--by-program] [--json]
   mvbounty ledger export [--format csv|markdown] [--out file] [--status ..] [--program ..]
+
+Triage (MergeVet finding -> report draft -> ledger)
+  mvbounty triage <audit.json|findings.json|audit-job-id> [--job <audit-job-id>] [--finding <id|index>]
+                  [--program slug] [--asset ..] [--researcher ..] [--slug ..]
+                  [--out reports/<slug>.json] [--ai] [--ledger] [--json]
+  mvbounty report from-audit <audit-job-id|audit.json> [--finding ..] [--program ..]
+                             [--out reports/<slug>.json] [--ai] [--ledger]
+  mvbounty ai triage <audit.json|findings.json> [--finding ..] [--program ..] [--out ..] [--ledger]
 
 Import & live validation
   mvbounty import <github-url|dir> [--ref main] [--dest dir] [--out bundle.json] [--json]
@@ -136,18 +176,24 @@ Import & live validation
   mvbounty replay <file.har|curl.sh|request.json> [--program <slug>] [--out evidence.md] [--json]
   mvbounty recon subs <domain> [--json]
   mvbounty recon crawl <url> [--program <slug>] [--depth 2] [--max-pages 50]
-                          [--provider static|firecrawl] [--out file] [--json]
+                          [--provider static|firecrawl|auto] [--out file] [--json]
   mvbounty recon js <file|url> [--json]
   mvbounty recon openapi <file> [--json]
   mvbounty recon search <query> [--provider keenable|firecrawl] [--top 10] [--json]
   mvbounty dedupe <draft.json|query...> [--corpus dir] [--top 5] [--threshold 0.3]
-                      [--online] [--json]
+                      [--online] [--provider auto|hackerone|keenable] [--json]
   mvbounty idor <config.json> [--json]
   mvbounty race <config.json> [--json]
+  mvbounty poc <script-file|code> [--lang python] [--program <slug>] [--domain a.com,b.com]
+                    [--allow-internet] [--timeout 30000] [--out result.json] [--json]
   mvbounty monitor <snapshot.json> <assets.json> [--json]
+  mvbounty monitor watch <query...> [--name ..] [--top 10] [--json]   (Keenable live monitor)
+  mvbounty monitor list [--status active] [--top 50] [--json]
+  mvbounty monitor check <monitor-id> [--top 10] [--json]
+  mvbounty monitor trigger <monitor-id> [--json]
   mvbounty submit <report.md|draft.json> --platform hackerone|bugcrowd|webhook
                   [--program slug] [--team-handle ..] [--username ..] [--token ..]
-                  [--webhook-url ..] [--dry-run] [--json]
+                  [--credentials-file path] [--webhook-url ..] [--dry-run] [--json]
   mvbounty browser <url> [--screenshot shot.png] [--json]
   mvbounty providers [--json]
   mvbounty ai <prompt...> [--system ".."] [--max-tokens 2048] [--temperature 0.2] [--json]
@@ -209,6 +255,30 @@ function printSearchResults(results) {
     if (e.trap) console.log(`   trap       : ${e.trap}`);
     console.log('');
   });
+}
+
+function cmdScan(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty scan <dir|file> [--lang go] [--category xss] [--bank bug|security|pack] [--top 25] [--min-score 0.25]');
+  if (!fs.existsSync(target)) fail(`path not found: ${target}`);
+  const excludeDirs = String(values.exclude ?? '').split(',').map((d) => d.trim()).filter(Boolean);
+  const result = scanRepo(target, {
+    bank: values.bank ?? 'all',
+    category: values.category,
+    language: values.lang ?? values.language,
+    top: parseNumber(values.top, 25, '--top'),
+    perFile: parseNumber(values['per-file'], 3, '--per-file'),
+    minScore: parseNumber(values['min-score'], 0.25, '--min-score'),
+    maxFiles: parseNumber(values['max-files'], 300, '--max-files'),
+    excludeDirs,
+  });
+  if (values.out) {
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else process.stdout.write(safeText(formatScan(result)));
+  if (values.out && !values.json) console.log(`written: ${values.out}`);
 }
 
 function printEntry(entry) {
@@ -330,6 +400,11 @@ function cmdProgram(positionals, values) {
 
 function cmdReport(positionals, values) {
   const sub = positionals[1];
+  if (sub === 'from-audit') {
+    const target = positionals[2] ?? values.job;
+    if (!target) fail('usage: mvbounty report from-audit <audit-job-id|audit.json> [--finding <id|index>] [--program slug] [--out reports/<slug>.json] [--ai] [--ledger]');
+    return runTriage(target, values);
+  }
   if (sub === 'init') {
     const rawSlug = positionals[2];
     if (!rawSlug) fail('usage: mvbounty report init <slug> [--program <slug>] [--out reports/<slug>.json]');
@@ -355,7 +430,7 @@ function cmdReport(positionals, values) {
       fs.writeFileSync(values.out, markdown);
       console.log(`rendered: ${values.out}`);
     } else {
-      process.stdout.write(markdown);
+      process.stdout.write(safeText(markdown));
     }
   } else {
     fail('usage: mvbounty report init|render ...');
@@ -365,16 +440,17 @@ function cmdReport(positionals, values) {
 function cmdLedger(positionals, values) {
   const sub = positionals[1];
   if (sub === 'add') {
-    const entry = addSubmission({
-      program: values.program,
-      title: values.title,
-      asset: values.asset,
-      severity: values.severity,
-      status: values.status,
-      bounty: values.bounty,
-      report: values.report,
-      notes: values.notes,
-    });
+    let input;
+    if (values['from-report']) {
+      const draft = readJsonFile(values['from-report']);
+      input = ledgerInputFromDraft(draft, { report: values.report ?? values['from-report'], notes: values.notes });
+    } else {
+      input = {};
+    }
+    for (const key of ['program', 'title', 'asset', 'severity', 'status', 'bounty', 'report', 'notes']) {
+      if (values[key] !== undefined) input[key] = values[key];
+    }
+    const entry = addSubmission(input);
     console.log(`added ${entry.id} (${entry.program} · ${entry.status})`);
   } else if (sub === 'list') {
     const rows = listSubmissions({ status: values.status, program: values.program });
@@ -408,17 +484,18 @@ function cmdLedger(positionals, values) {
       fs.writeFileSync(values.out, text);
       console.log(`exported: ${values.out}`);
     } else {
-      process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+      const outputText = safeText(text);
+      process.stdout.write(outputText.endsWith('\n') ? outputText : `${outputText}\n`);
     }
   } else {
     fail('usage: mvbounty ledger add|list|set|summary|export ...');
   }
 }
 
-function cmdImport(positionals, values) {
+async function cmdImport(positionals, values) {
   const target = positionals[1];
   if (!target) fail('usage: mvbounty import <github-url|dir> [--ref main] [--dest dir] [--out bundle.json]');
-  const result = importRepo(target, {
+  const result = await importRepo(target, {
     ref: values.ref,
     dest: values.dest,
     token: values.token ?? process.env.GITHUB_TOKEN,
@@ -571,6 +648,15 @@ async function cmdRecon(positionals, values) {
       }
       result = await providers.firecrawl.crawl(target, { limit: maxPages, maxDepth });
       if (program) result = scopeFirecrawlCrawl(result, program);
+    } else if (provider === 'auto') {
+      const providers = loadProviders(values);
+      result = await crawlAuto(target, {
+        crawlStatic: (url, options) => crawlSite(url, options),
+        firecrawl: providers.firecrawl,
+        program,
+        maxPages,
+        maxDepth,
+      });
     } else {
       result = await crawlSite(target, { maxPages, maxDepth, program });
     }
@@ -579,7 +665,8 @@ async function cmdRecon(positionals, values) {
       fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
     }
     if (values.json) console.log(JSON.stringify(result, null, 2));
-    else if (provider === 'firecrawl') {
+    else if (provider === 'firecrawl' || result.provider === 'firecrawl') {
+      console.log(`provider: ${result.provider ?? provider}${result.fallback ? ' (fallback from static)' : ''}`);
       console.log(`pages: ${result.pages?.length ?? 0}`);
       for (const page of result.pages ?? []) console.log(`  ${page.url ?? page.finalUrl ?? ''}`);
       if (program) {
@@ -587,6 +674,7 @@ async function cmdRecon(positionals, values) {
         for (const ep of (result.endpoints ?? []).slice(0, 50)) console.log(`  ${ep}`);
       }
     } else {
+      if (result.provider) console.log(`provider: ${result.provider}${result.firecrawlError ? ` (firecrawl error: ${result.firecrawlError})` : ''}`);
       console.log(`pages: ${result.pages.length}, scripts: ${result.scripts.length}, forms: ${result.forms.length}, endpoints: ${result.endpoints.length}`);
       for (const ep of result.endpoints.slice(0, 50)) console.log(`  ${ep}`);
     }
@@ -677,7 +765,16 @@ async function cmdDedupe(positionals, values) {
   const output = { matches: matches.map((m) => ({ score: m.score, id: m.entry.id, title: m.entry.title, program: m.entry.program ?? null, asset: m.entry.asset ?? null })) };
   if (values.online) {
     const text = typeof query === 'string' ? query : [query.title, query.summary, query.impact].filter(Boolean).join(' ');
-    output.online = await checkOnline({ query: text, limit: parseNumber(values.top, 5, '--top') });
+    const provider = values.provider ?? 'auto';
+    if (!['auto', 'hackerone', 'keenable'].includes(provider)) fail(`unknown online provider: ${provider} (expected auto, hackerone, keenable)`);
+    const limit = parseNumber(values.top, 5, '--top');
+    if (provider === 'hackerone' || provider === 'auto') {
+      output.online = await checkOnline({ query: text, limit });
+    }
+    if (provider === 'keenable' || provider === 'auto') {
+      const providers = loadProviders(values);
+      output.onlineKeenable = await checkOnlineKeenable({ query: text, keenable: providers.keenable, limit });
+    }
   }
   if (values.json) console.log(JSON.stringify(output, null, 2));
   else {
@@ -685,10 +782,18 @@ async function cmdDedupe(positionals, values) {
     for (const m of matches) console.log(`${m.score.toFixed(3)}  ${m.entry.id}  ${m.entry.title}`);
     if (output.online) {
       if (output.online.ok) {
-        console.log(`online matches: ${output.online.matches.length}`);
+        console.log(`online matches (hackerone): ${output.online.matches.length}`);
         for (const m of output.online.matches) console.log(`  ${m.title ?? ''} ${m.url ?? ''}`);
       } else {
-        console.log(`online check unavailable: ${output.online.error ?? 'unknown error'}`);
+        console.log(`online check (hackerone) unavailable: ${output.online.error ?? 'unknown error'}`);
+      }
+    }
+    if (output.onlineKeenable) {
+      if (output.onlineKeenable.ok) {
+        console.log(`online matches (keenable): ${output.onlineKeenable.matches.length}`);
+        for (const m of output.onlineKeenable.matches) console.log(`  ${m.title ?? ''} ${m.url ?? ''}`);
+      } else {
+        console.log(`online check (keenable) unavailable: ${output.onlineKeenable.error ?? 'unknown error'}`);
       }
     }
   }
@@ -719,10 +824,63 @@ async function cmdRace(positionals, values) {
   }
 }
 
-function cmdMonitor(positionals, values) {
+async function cmdMonitor(positionals, values) {
+  const sub = positionals[1];
+  if (['watch', 'list', 'check', 'trigger'].includes(sub)) {
+    const providers = loadProviders(values);
+    if (!providers.keenable) fail('Keenable is not configured (KEENABLE_API_KEY)');
+    if (sub === 'watch') {
+      const query = positionals.slice(2).join(' ').trim();
+      if (!query) fail('usage: mvbounty monitor watch <query...> [--name ..] [--top 10]');
+      const result = await providers.keenable.liveMonitor(query, {
+        name: values.name,
+        limit: values.top !== undefined ? parseNumber(values.top, 10, '--top') : undefined,
+      });
+      if (values.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(`watch created: ${JSON.stringify(result)}`);
+      return;
+    }
+    if (sub === 'list') {
+      const result = await providers.keenable.listMonitors({
+        status: values.status,
+        limit: values.top !== undefined ? parseNumber(values.top, 10, '--top') : undefined,
+      });
+      if (values.json) console.log(JSON.stringify(result, null, 2));
+      else {
+        if (result.monitors.length === 0) console.log('No monitors.');
+        for (const m of result.monitors) {
+          console.log(`${String(m.id ?? '-').padEnd(24)} ${String(m.status ?? '-').padEnd(10)} ${m.name ?? ''} ${m.search?.query ?? m.query ?? ''}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'check') {
+      const id = positionals[2];
+      if (!id) fail('usage: mvbounty monitor check <monitor-id> [--top 10]');
+      const result = await providers.keenable.checkMonitor(id, {
+        limit: values.top !== undefined ? parseNumber(values.top, 10, '--top') : undefined,
+      });
+      if (values.json) console.log(JSON.stringify(result, null, 2));
+      else {
+        console.log(`monitor ${result.monitorId}: ${result.deliveries.length} deliveries`);
+        for (const delivery of result.deliveries) {
+          console.log(`  ${delivery.deliveredAt ?? ''}`);
+          for (const item of delivery.results) console.log(`    ${item.title ?? ''}  ${item.url ?? ''}`);
+        }
+      }
+      return;
+    }
+    if (sub === 'trigger') {
+      const id = positionals[2];
+      if (!id) fail('usage: mvbounty monitor trigger <monitor-id>');
+      const result = await providers.keenable.triggerMonitor(id);
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+  }
   const snapshotFile = positionals[1];
   const assetsFile = values.input ?? positionals[2];
-  if (!snapshotFile || !assetsFile) fail('usage: mvbounty monitor <snapshot.json> <assets.json>');
+  if (!snapshotFile || !assetsFile) fail('usage: mvbounty monitor <snapshot.json> <assets.json> | watch|list|check|trigger ...');
   const next = readJsonFile(assetsFile);
   const diff = updateMonitor(snapshotFile, next);
   if (values.json) console.log(JSON.stringify(diff, null, 2));
@@ -735,23 +893,73 @@ function firstHeading(markdown) {
 }
 
 function resolveSubmitCredentials(platform, values) {
+  let parsed = {};
+  if (values['credentials-file']) {
+    if (!fs.existsSync(values['credentials-file'])) fail(`credentials file not found: ${values['credentials-file']}`);
+    parsed = parseCredentialText(platform, fs.readFileSync(values['credentials-file'], 'utf8')) ?? {};
+  }
   if (platform === 'hackerone') {
     return {
-      username: values.username ?? process.env.HACKERONE_API_USERNAME,
-      token: values.token ?? process.env.HACKERONE_API_TOKEN,
-      teamHandle: values['team-handle'] ?? process.env.HACKERONE_TEAM_HANDLE,
+      ...parsed,
+      username: values.username ?? parsed.username ?? process.env.HACKERONE_API_USERNAME,
+      token: values.token ?? parsed.token ?? process.env.HACKERONE_API_TOKEN,
+      teamHandle: values['team-handle'] ?? parsed.teamHandle ?? process.env.HACKERONE_TEAM_HANDLE,
     };
   }
   if (platform === 'bugcrowd') {
-    return { token: values.token ?? process.env.BUGCROWD_API_TOKEN };
+    return {
+      ...parsed,
+      token: values.token ?? parsed.token ?? process.env.BUGCROWD_API_TOKEN,
+    };
   }
   if (platform === 'webhook') {
     return {
-      webhookUrl: values['webhook-url'] ?? process.env.MVBOUNTY_WEBHOOK_URL,
-      token: values.token ?? process.env.MVBOUNTY_WEBHOOK_TOKEN,
+      ...parsed,
+      webhookUrl: values['webhook-url'] ?? parsed.webhookUrl ?? process.env.MVBOUNTY_WEBHOOK_URL,
+      token: values.token ?? parsed.token ?? process.env.MVBOUNTY_WEBHOOK_TOKEN,
     };
   }
   return {};
+}
+
+async function cmdPoc(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty poc <script-file|code> [--lang python] [--program <slug>] [--domain a.com,b.com] [--allow-internet] [--timeout 30000] [--out result.json] [--json]');
+  const providers = loadProviders(values);
+  if (!providers.e2b) fail('E2B is not configured (E2B_API_KEY)');
+  const program = values.program ? loadProgramArg(values.program) : undefined;
+  const allowedDomains = String(values.domain ?? '').split(',').map((d) => d.trim()).filter(Boolean);
+  const options = {
+    e2b: providers.e2b,
+    language: values.lang ?? values.language,
+    program,
+    allowedDomains,
+    allowInternet: values['allow-internet'],
+    timeoutMs: parseNumber(values.timeout, 30000, '--timeout'),
+  };
+  const result = fs.existsSync(target)
+    ? await runPocFile(target, options)
+    : await runPoc({ ...options, language: options.language ?? 'python', code: target });
+  if (values.out) {
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    const egress = result.egress ?? { allowInternet: false, allowedDomains: [] };
+    const domains = egress.allowedDomains ?? [];
+    const mode = egress.allowInternet ? 'internet' : domains.length > 0 ? 'domains' : 'offline';
+    console.log(`sandbox: ${result.sandboxId ?? '-'}  exit=${result.exitCode ?? '-'}  egress=${mode} (${domains.join(', ') || 'no domains'})  ${result.durationMs ?? 0}ms`);
+    if (result.stdout) {
+      const text = safeText(result.stdout);
+      process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+    }
+    if (result.stderr) {
+      const text = safeText(result.stderr);
+      process.stderr.write(text.endsWith('\n') ? text : `${text}\n`);
+    }
+  }
+  if (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) process.exitCode = 1;
 }
 
 async function cmdSubmit(positionals, values) {
@@ -763,7 +971,12 @@ async function cmdSubmit(positionals, values) {
   const raw = fs.readFileSync(file, 'utf8');
   let report;
   if (file.endsWith('.json')) {
-    const draft = JSON.parse(raw);
+    let draft;
+    try {
+      draft = JSON.parse(raw);
+    } catch (err) {
+      fail(`invalid JSON in ${file}: ${err.message}`);
+    }
     const program = values.program ?? draft.program ?? '';
     report = {
       title: draft.title,
@@ -830,6 +1043,11 @@ function cmdProviders(values) {
 }
 
 async function cmdAi(positionals, values) {
+  if (positionals[1] === 'triage') {
+    const target = positionals[2];
+    if (!target) fail('usage: mvbounty ai triage <audit.json|findings.json|audit-job-id> [--finding <id|index>] [--program slug] [--out reports/<slug>.json] [--ledger]');
+    return runTriage(target, { ...values, ai: true });
+  }
   const prompt = positionals.slice(1).join(' ').trim();
   if (!prompt) fail('usage: mvbounty ai <prompt...> [--system ".."] [--max-tokens 2048] [--temperature 0.2]');
   const client = createLlmClient();
@@ -842,6 +1060,60 @@ async function cmdAi(positionals, values) {
   });
   if (values.json) console.log(JSON.stringify(result, null, 2));
   else console.log(result.text);
+}
+
+async function resolveAuditInput(target, values) {
+  if (target && fs.existsSync(target) && !fs.statSync(target).isDirectory()) return readJsonFile(target);
+  const looksLikeJob = target && (/^audit-[0-9a-z]+$/i.test(target) || Boolean(values.job));
+  if (looksLikeJob) {
+    const client = makeClient(values);
+    if (!client.apiKey) fail('MERGEVET_API_KEY is required to fetch an audit job (or pass --api-key)');
+    return await client.getAudit(target);
+  }
+  fail('usage: mvbounty triage <audit.json|findings.json|audit-job-id> [--finding <id|index>] [--program slug] [--out reports/<slug>.json] [--ai] [--ledger]');
+}
+
+async function runTriage(target, values) {
+  const input = await resolveAuditInput(target, values);
+  const findings = findingsFromAudit(input);
+  if (findings.length === 0) fail('no findings in input');
+  const finding = selectFinding(findings, values.finding);
+  const program = values.program ?? '';
+  const asset = values.asset ?? '';
+  let draft = draftFromFinding(finding, {
+    program,
+    asset,
+    researcher: values.researcher ?? '',
+    slug: values.slug ?? '',
+  });
+  if (values.ai) {
+    try {
+      const llm = createLlmClient();
+      const triage = await triageFinding(finding, { llm, program, asset });
+      draft = mergeTriage(draft, triage);
+    } catch (err) {
+      console.error(`warning: AI triage failed: ${err?.message ?? err}`);
+    }
+  }
+  for (const warning of validateDraft(draft)) console.error(`warning: ${warning}`);
+  let outPath = values.out ?? '';
+  if (outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    fs.writeFileSync(outPath, `${JSON.stringify(draft, null, 2)}\n`);
+  }
+  if (values.json || !outPath) console.log(JSON.stringify(draft, null, 2));
+  else console.log(`draft: ${outPath} (${draft.title})`);
+  if (values.ledger) {
+    const entry = addSubmission(ledgerInputFromDraft(draft, { report: outPath }));
+    if (values.json) console.error(`ledger: ${entry.id} (${entry.program || '-'} · ${entry.status})`);
+    else console.log(`ledger: ${entry.id} (${entry.program || '-'} · ${entry.status})`);
+  }
+}
+
+async function cmdTriage(positionals, values) {
+  const target = positionals[1] ?? values.job;
+  if (!target) fail('usage: mvbounty triage <audit.json|findings.json|audit-job-id> [--job <audit-job-id>] [--finding <id|index>] [--program slug] [--out reports/<slug>.json] [--ai] [--ledger]');
+  await runTriage(target, values);
 }
 
 function makeClient(values) {
@@ -926,7 +1198,10 @@ async function cmdAudit(positionals, values) {
     console.error(`collected ${collected.total} files${collected.truncated ? ' (truncated at max files)' : ''}, skipped ${collected.skipped}`);
   } else {
     const source = /^[\w.-]+\/[\w.-]+$/.test(target) ? `https://github.com/${target}` : target;
-    const imported = importRepo(source, {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source) && !/^(https?|ssh):\/\/(?:[^@/]+@)?(?:www\.)?github\.com\//i.test(source) && !/^git@github\.com:/i.test(source)) {
+      fail(`unsupported repository URL (only GitHub is supported): ${target}`);
+    }
+    const imported = await importRepo(source, {
       ref: values.ref,
       token: values.token ?? process.env.GITHUB_TOKEN,
       maxFiles: parseNumber(values['max-files'], 500, '--max-files'),
@@ -986,7 +1261,13 @@ async function cmdBugReport(positionals, values, { forceCategory } = {}) {
 }
 
 async function main(argv) {
-  const { positionals, values } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true });
+  let positionals;
+  let values;
+  try {
+    ({ positionals, values } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true }));
+  } catch (err) {
+    fail(err?.message ?? String(err));
+  }
   if (values.help) {
     process.stdout.write(HELP);
     return;
@@ -1002,12 +1283,18 @@ async function main(argv) {
       return cmdShow(positionals, values);
     case 'stats':
       return cmdStats(values);
+    case 'scan':
+      return cmdScan(positionals, values);
     case 'cvss':
       return cmdCvss(positionals, values);
     case 'program':
       return cmdProgram(positionals, values);
     case 'report':
       return cmdReport(positionals, values);
+    case 'triage':
+      return cmdTriage(positionals, values);
+    case 'poc':
+      return cmdPoc(positionals, values);
     case 'ledger':
       return cmdLedger(positionals, values);
     case 'import':
@@ -1054,6 +1341,6 @@ async function main(argv) {
 try {
   await main(process.argv.slice(2));
 } catch (err) {
-  console.error(`error: ${err?.message ?? err}`);
+  console.error(`error: ${safeText(err?.message ?? err)}`);
   process.exit(1);
 }

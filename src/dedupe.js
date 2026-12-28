@@ -402,3 +402,44 @@ export async function checkWithMergeVet(client, payload) {
   }
   return client.dedupeAdvisory(payload);
 }
+
+/**
+ * Best-effort online duplicate check backed by a Keenable client. Never throws:
+ * a missing client, empty query, rejected search or unexpected payload all
+ * resolve to `{ ok: false, error, matches: [] }`.
+ */
+export async function checkOnlineKeenable({ query = '', keenable, limit = 5, timeoutMs } = {}) {
+  if (!keenable || typeof keenable.search !== 'function') {
+    return { ok: false, error: 'Keenable is not configured', matches: [] };
+  }
+  const queryText = String(query ?? '');
+  if (!queryText.trim()) {
+    return { ok: false, error: 'query is required', matches: [] };
+  }
+  const n = Number(limit);
+  const safeLimit = Number.isFinite(n) && n > 0 ? Math.floor(n) : 5;
+  try {
+    const options = { limit: safeLimit };
+    if (timeoutMs !== undefined) options.timeoutMs = timeoutMs;
+    const payload = await keenable.search(queryText, options);
+    const results = Array.isArray(payload?.results) ? payload.results : [];
+    const matches = [];
+    for (const item of results) {
+      if (!item || typeof item !== 'object') continue;
+      const title = String(item.title ?? '');
+      const url = String(item.url ?? '');
+      if (!title && !url) continue;
+      const match = {
+        title,
+        url,
+        snippet: String(item.snippet ?? item.description ?? ''),
+      };
+      if (item.published_at) match.published_at = String(item.published_at);
+      matches.push(match);
+      if (matches.length >= safeLimit) break;
+    }
+    return { ok: true, matches };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err), matches: [] };
+  }
+}

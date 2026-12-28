@@ -5,6 +5,7 @@ import {
   mapSeverityToHackerOne,
   hackerOneReportBody,
   buildSubmissionPayload,
+  parseCredentialText,
   submitReport,
 } from '../src/submit.js';
 
@@ -76,8 +77,10 @@ test('hackerOneReportBody builds H1 attributes with optional weakness_id and imp
   assert.equal(noWeakness.impact, report.impact);
   assert.ok(!('weakness_id' in noWeakness));
 
-  const noImpact = hackerOneReportBody({ ...report, impact: '' }, {});
-  assert.ok(!('impact' in noImpact));
+  const noImpact = hackerOneReportBody({ ...report, impact: '', summary: '' }, {});
+  assert.equal(noImpact.impact, 'Refer to the vulnerability information.');
+  const summaryImpact = hackerOneReportBody({ ...report, impact: '' }, {});
+  assert.equal(summaryImpact.impact, report.summary);
 });
 
 test('hackerOneReportBody composes fields when body is missing', () => {
@@ -133,7 +136,7 @@ test('buildSubmissionPayload bugcrowd uses JSON:API submission resource, program
   });
   assert.equal(payload.url, 'https://api.bugcrowd.com/submissions');
   assert.equal(payload.method, 'POST');
-  assert.equal(payload.headers['Content-Type'], 'application/vnd.api+json');
+  assert.equal(payload.headers['Content-Type'], 'application/vnd.bugcrowd.v4+json');
   assert.equal(payload.headers.Accept, 'application/vnd.bugcrowd+json');
   assert.equal(payload.headers.Authorization, 'Token bc-token');
   assert.deepEqual(payload.body, {
@@ -142,7 +145,8 @@ test('buildSubmissionPayload bugcrowd uses JSON:API submission resource, program
       attributes: {
         title: report.title,
         description: `${report.body}\n\n## Asset\n\n${report.asset}`,
-        severity: 'high',
+        severity: 2,
+        cvss_string: report.cvss_vector,
       },
       relationships: {
         program: {
@@ -258,7 +262,7 @@ test('severity is derived from cvss_vector/cvss when report.severity is missing'
     { ...withoutSeverity, cvss_vector: criticalVector },
     { token: 't', programId: 'acme-program' },
   );
-  assert.equal(bc.body.data.attributes.severity, 'critical');
+  assert.equal(bc.body.data.attributes.severity, 1);
 
   const h1FromCvss = hackerOneReportBody(
     { ...withoutSeverity, cvss_vector: '', cvss: 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N' },
@@ -277,14 +281,14 @@ test('severity is derived from cvss_vector/cvss when report.severity is missing'
     { ...withoutSeverity, cvss_vector: '', cvss: '' },
     { token: 't', programId: 'acme-program' },
   );
-  assert.equal(bcNoCvss.body.data.attributes.severity, 'medium');
+  assert.equal(bcNoCvss.body.data.attributes.severity, 3);
 
   const bcInvalidVector = buildSubmissionPayload(
     'bugcrowd',
     { ...withoutSeverity, cvss_vector: 'not-a-vector', cvss: 'not-a-score' },
     { token: 't', programId: 'acme-program' },
   );
-  assert.equal(bcInvalidVector.body.data.attributes.severity, 'medium');
+  assert.equal(bcInvalidVector.body.data.attributes.severity, 3);
 
   // Explicit severity still wins over the vector.
   const explicit = hackerOneReportBody(
@@ -585,4 +589,52 @@ test('submitReport handles non-JSON success responses without crashing', async (
   assert.equal(result.status, 200);
   assert.equal(result.response, 'accepted');
   assert.equal(result.reportUrl, null);
+});
+
+test('parseCredentialText normalizes Bugcrowd and HackerOne credential files', () => {
+  assert.deepEqual(parseCredentialText('bugcrowd', 'Token abc:def\n'), { token: 'abc:def' });
+  assert.deepEqual(parseCredentialText('bugcrowd', 'Token abc:def'), { token: 'abc:def' });
+  assert.deepEqual(parseCredentialText('bugcrowd', 'abc:def'), { token: 'abc:def' });
+  assert.deepEqual(parseCredentialText('bugcrowd', ''), {});
+
+  assert.deepEqual(parseCredentialText('hackerone', 'alice:s3cret'), { username: 'alice', token: 's3cret' });
+  assert.deepEqual(parseCredentialText('hackerone', 'single-token'), { token: 'single-token' });
+  assert.deepEqual(parseCredentialText('hackerone', '  alice:tok:with:colons  '), { username: 'alice', token: 'tok:with:colons' });
+
+  assert.deepEqual(
+    parseCredentialText('bugcrowd', JSON.stringify({ programId: 'p1', token: 'Token t:1', targetId: 'tgt', vrtId: 'xss' })),
+    { token: 't:1', programId: 'p1', targetId: 'tgt', vrtId: 'xss' },
+  );
+  assert.deepEqual(
+    parseCredentialText('hackerone', JSON.stringify({ api_username: 'alice', api_token: 'tok', team_handle: 'acme' })),
+    { username: 'alice', token: 'tok', teamHandle: 'acme' },
+  );
+  assert.deepEqual(parseCredentialText('webhook', 'https://hooks.example.test/x'), { webhookUrl: 'https://hooks.example.test/x' });
+});
+
+test('Bugcrowd payload strips a duplicated Token prefix and maps severity to 1..5', () => {
+  const payload = buildSubmissionPayload(
+    'bugcrowd',
+    { ...report, severity: 'critical', vrt_id: 'cross_site_scripting_xss' },
+    { token: 'Token user:pass', programId: 'acme-program' },
+  );
+  assert.equal(payload.headers.Authorization, 'Token user:pass');
+  assert.equal(payload.body.data.attributes.severity, 1);
+  assert.equal(payload.body.data.attributes.vrt_id, 'cross_site_scripting_xss');
+
+  const low = buildSubmissionPayload('bugcrowd', { ...report, severity: 'info' }, { token: 't', programId: 'p' });
+  assert.equal(low.body.data.attributes.severity, 5);
+
+  const unknown = buildSubmissionPayload('bugcrowd', { ...report, severity: 'weird' }, { token: 't', programId: 'p' });
+  assert.ok(!('severity' in unknown.body.data.attributes));
+});
+
+test('hackerone payload supports baseUrl override and always includes impact', () => {
+  const payload = buildSubmissionPayload(
+    'hackerone',
+    { ...report, impact: '', summary: '' },
+    { username: 'a', token: 'b', baseUrl: 'http://127.0.0.1:9000/' },
+  );
+  assert.equal(payload.url, 'http://127.0.0.1:9000/v1/hackers/reports');
+  assert.equal(payload.body.data.attributes.impact, 'Refer to the vulnerability information.');
 });

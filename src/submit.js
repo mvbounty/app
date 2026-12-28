@@ -13,10 +13,176 @@ const HACKERONE_SEVERITY_MAP = {
   critical: 'critical',
 };
 
+// Bugcrowd's submission API uses priority integers: 1 = P1 Critical through
+// 5 = P5 Informational.
+const BUGCROWD_SEVERITY_MAP = {
+  critical: 1,
+  high: 2,
+  severe: 2,
+  medium: 3,
+  moderate: 3,
+  low: 4,
+  info: 5,
+  informational: 5,
+  none: 5,
+};
+
 /** Map a report severity (any case, CVSS-style names) to a HackerOne rating. */
 export function mapSeverityToHackerOne(severity) {
   const key = String(severity ?? '').trim().toLowerCase();
   return HACKERONE_SEVERITY_MAP[key] || 'medium';
+}
+
+/** Map a report severity (any case, CVSS-style names, or 1-5) to a Bugcrowd priority integer. */
+export function mapSeverityToBugcrowd(severity) {
+  const key = String(severity ?? '').trim().toLowerCase();
+  if (/^[1-5]$/.test(key)) return Number(key);
+  return BUGCROWD_SEVERITY_MAP[key] || 3;
+}
+
+function stripLeadingTokenPrefix(value, { all = false } = {}) {
+  let token = toText(value);
+  const prefix = /^token\s+/i;
+  if (all) {
+    while (prefix.test(token)) token = token.replace(prefix, '').trim();
+  } else if (prefix.test(token)) {
+    token = token.replace(prefix, '').trim();
+  }
+  return token;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackHost(hostname) {
+  return LOOPBACK_HOSTS.has(String(hostname ?? '').toLowerCase());
+}
+
+/**
+ * Validate a credential-supplied service base URL: https, or http on loopback
+ * (for local mocks). Prevents sending API credentials over cleartext HTTP.
+ */
+function normalizeServiceBaseUrl(raw, fallback, label) {
+  const value = String(raw || fallback).replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${label} base URL is invalid: ${value}`);
+  }
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))) {
+    throw new Error(`${label} base URL must be https (or http on loopback): ${value}`);
+  }
+  return value;
+}
+
+function validateWebhookUrl(raw) {
+  const value = String(raw ?? '').trim();
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`webhook URL is invalid: ${value}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`webhook URL must be http(s): ${value}`);
+  }
+  return value;
+}
+
+function firstText(...values) {
+  for (const value of values) {
+    const text = toText(value);
+    if (text) return text;
+  }
+  return '';
+}
+
+function parseJsonCredentialObject(text) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('Invalid JSON credential text');
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Credential JSON must be an object');
+  }
+  return raw;
+}
+
+function normalizeJsonCredential(platform, raw) {
+  if (platform === 'hackerone' || platform === 'bugcrowd') {
+    const username = firstText(raw.username, raw.apiUsername, raw.api_username);
+    const rawToken = firstText(raw.token, raw.apiToken, raw.api_token, raw.apiKey, raw.api_key);
+    const token = platform === 'bugcrowd' ? stripLeadingTokenPrefix(rawToken) : rawToken;
+    const teamHandle = firstText(raw.teamHandle, raw.team_handle);
+    const programId = firstText(raw.programId, raw.program_id);
+    const targetId = firstText(raw.targetId, raw.target_id);
+    const weaknessId = firstText(raw.weaknessId, raw.weakness_id);
+    const vrtId = firstText(raw.vrtId, raw.vrt_id);
+    const webhookUrl = firstText(raw.webhookUrl, raw.webhook_url);
+    const baseUrl = firstText(raw.baseUrl, raw.base_url);
+    const result = {};
+    if (username) result.username = username;
+    if (token) result.token = token;
+    if (teamHandle) result.teamHandle = teamHandle;
+    if (programId) result.programId = programId;
+    if (targetId) result.targetId = targetId;
+    if (weaknessId) result.weaknessId = weaknessId;
+    if (vrtId) result.vrtId = vrtId;
+    if (webhookUrl) result.webhookUrl = webhookUrl;
+    if (baseUrl) result.baseUrl = baseUrl;
+    return result;
+  }
+  const result = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') result[key] = value.trim();
+    else if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
+/**
+ * Parse a credential file's text into submission credentials.
+ *
+ * hackerone:
+ *   - `username:token` -> `{ username, token }` (split on the first colon)
+ *   - single value -> `{ token }` (pass username separately)
+ * bugcrowd:
+ *   - `Token <token>`, `Token <id>:<secret>`, or bare `<id>:<secret>`
+ *     -> `{ token }` with the `Token ` prefix stripped (first non-empty line)
+ * webhook/other:
+ *   - JSON object -> trimmed key/value object
+ *   - other text -> `{ token: <trimmed text> }`
+ * Any platform: text beginning with `{` is parsed as JSON. Recognized aliases
+ * are `username|apiUsername|api_username`, `token|apiToken|api_token`,
+ * `teamHandle|team_handle`; bugcrowd also accepts `programId|program_id`.
+ */
+export function parseCredentialText(platform, text) {
+  const name = String(platform ?? '').trim().toLowerCase();
+  const raw = typeof text === 'string' ? text : text === undefined || text === null ? '' : String(text);
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    return normalizeJsonCredential(name, parseJsonCredentialObject(trimmed));
+  }
+  const line = raw.split(/\r?\n/).map((item) => item.trim()).find(Boolean) || '';
+  if (!line) return {};
+  if (name === 'bugcrowd') {
+    const token = stripLeadingTokenPrefix(line);
+    return token ? { token } : {};
+  }
+  if (name === 'hackerone') {
+    const separator = line.indexOf(':');
+    if (separator > 0 && separator < line.length - 1) {
+      return {
+        username: line.slice(0, separator).trim(),
+        token: line.slice(separator + 1).trim(),
+      };
+    }
+    return { token: line };
+  }
+  if (name === 'webhook') return { webhookUrl: line };
+  return { token: line };
 }
 
 function toText(value) {
@@ -88,8 +254,8 @@ export function hackerOneReportBody(report = {}, credentials = {}) {
     vulnerability_information: report.body || composeReportBody(report),
     severity_rating: mapSeverityToHackerOne(resolveReportSeverity(report)),
   };
-  const impact = toText(report.impact);
-  if (impact) attributes.impact = impact;
+  const impact = toText(report.impact) || toText(report.summary) || 'Refer to the vulnerability information.';
+  attributes.impact = impact;
   if (credentials.weaknessId !== undefined && credentials.weaknessId !== null && credentials.weaknessId !== '') {
     attributes.weakness_id = credentials.weaknessId;
   }
@@ -120,8 +286,10 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
     const username = credentials.username ?? '';
     const token = credentials.token ?? '';
     const authorization = `Basic ${Buffer.from(`${username}:${token}`, 'utf8').toString('base64')}`;
+    const base = normalizeServiceBaseUrl(credentials.baseUrl, 'https://api.hackerone.com', 'HackerOne');
+    const url = base.endsWith('/v1/hackers/reports') ? base : `${base}/v1/hackers/reports`;
     return {
-      url: 'https://api.hackerone.com/v1/hackers/reports',
+      url,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -138,10 +306,9 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
   }
 
   if (name === 'bugcrowd') {
-    const base = String(credentials.baseUrl || 'https://api.bugcrowd.com').replace(/\/+$/, '');
+    const base = normalizeServiceBaseUrl(credentials.baseUrl, 'https://api.bugcrowd.com', 'Bugcrowd');
     const url = base.endsWith('/submissions') ? base : `${base}/submissions`;
     const programId = requireBugcrowdProgramId(report, credentials);
-    const resolvedSeverity = resolveReportSeverity(report);
     // Bugcrowd API 1.4.1 documents `target` as an optional JSON:API
     // relationship whose id is the target resource UUID. Free-form asset text
     // is not a valid target id, so only use explicit target identifiers.
@@ -159,8 +326,17 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
     const attributes = {
       title: report.title || '',
       description,
-      severity: String(resolvedSeverity || 'medium').toLowerCase(),
     };
+    const severityKey = String(resolveReportSeverity(report) || '').trim().toLowerCase();
+    let severityCode;
+    if (severityKey === '') severityCode = BUGCROWD_SEVERITY_MAP.medium;
+    else if (/^[1-5]$/.test(severityKey)) severityCode = Number(severityKey);
+    else if (Object.hasOwn(BUGCROWD_SEVERITY_MAP, severityKey)) severityCode = BUGCROWD_SEVERITY_MAP[severityKey];
+    if (severityCode !== undefined) attributes.severity = severityCode;
+    const cvssVector = toText(report.cvss_vector);
+    if (/^CVSS:(3\.[01]|4\.0)\//.test(cvssVector)) attributes.cvss_string = cvssVector;
+    const vrtId = toText(report.vrt_id) || toText(credentials.vrtId);
+    if (vrtId) attributes.vrt_id = vrtId;
     const relationships = {
       program: {
         data: { type: 'program', id: programId },
@@ -175,9 +351,9 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
       url,
       method: 'POST',
       headers: {
-        'Content-Type': 'application/vnd.api+json',
+        'Content-Type': 'application/vnd.bugcrowd.v4+json',
         Accept: 'application/vnd.bugcrowd+json',
-        Authorization: `Token ${credentials.token ?? ''}`,
+        Authorization: `Token ${stripLeadingTokenPrefix(credentials.token)}`,
       },
       body: {
         data: {
@@ -190,10 +366,11 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
   }
 
   // webhook
-  const webhookUrl = credentials.webhookUrl || credentials.url;
-  if (!webhookUrl) {
+  const rawWebhookUrl = credentials.webhookUrl || credentials.url;
+  if (!rawWebhookUrl) {
     throw new Error('webhook submission requires credentials.webhookUrl (or credentials.url)');
   }
+  const webhookUrl = validateWebhookUrl(rawWebhookUrl);
   const headers = { 'Content-Type': 'application/json' };
   if (credentials.token) headers.Authorization = `Bearer ${credentials.token}`;
   return {

@@ -177,7 +177,9 @@ function normalizeTargetHost(raw) {
   const authority = extractAuthority(value, hasScheme);
   const rawPort = explicitPortFromAuthority(authority);
   if (rawPort === null || (rawPort !== '' && !/^\d+$/.test(rawPort))) return null;
-  const port = rawPort !== '' ? String(Number(rawPort)) : url.port;
+  let port = rawPort !== '' ? String(Number(rawPort)) : url.port;
+  if (!port && url.protocol === 'https:') port = '443';
+  else if (!port && url.protocol === 'http:') port = '80';
   return { host, port };
 }
 

@@ -855,6 +855,42 @@ test('replayRequest strips origin-bound credentials when a redirect changes orig
   assert.equal(res.finalUrl, 'https://other.test/echo');
 });
 
+test('replayRequest allows cross-origin HTTPS to HTTP redirects after stripping origin-bound credentials', async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, headers: options.headers });
+    if (calls.length === 1) {
+      return new Response('moved', { status: 302, headers: { Location: 'http://other.test/echo' } });
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  };
+
+  const res = await replayRequest(
+    {
+      method: 'GET',
+      url: 'https://api.acme.test/start',
+      headers: {
+        Authorization: 'Bearer secret',
+        Cookie: 'sid=1',
+        'Proxy-Authorization': 'Basic abc',
+        'X-Keep': 'yes',
+      },
+      body: null,
+    },
+    { fetchImpl },
+  );
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].headers.Authorization, 'Bearer secret');
+  assert.equal(calls[1].url, 'http://other.test/echo');
+  assert.equal(calls[1].headers.Authorization, undefined);
+  assert.equal(calls[1].headers.Cookie, undefined);
+  assert.equal(calls[1].headers['Proxy-Authorization'], undefined);
+  assert.equal(calls[1].headers['X-Keep'], 'yes');
+  assert.equal(res.ok, true);
+  assert.equal(res.finalUrl, 'http://other.test/echo');
+});
+
 test('replayRequest requires HTTPS for credentialed requests on non-loopback hosts', async () => {
   const calls = [];
   const fetchImpl = async (url, options) => {
@@ -902,23 +938,129 @@ test('replayRequest requires HTTPS for credentialed requests on non-loopback hos
   assert.equal(anonymous.ok, true);
 });
 
-test('replayRequest rejects HTTPS to HTTP redirects that carry credentials', async () => {
-  const fetchImpl = async (url) => {
+test('replayRequest strips credentials on HTTPS to HTTP redirect instead of rejecting', async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, headers: options.headers });
     if (url === 'https://api.acme.test/start') {
       return new Response(null, { status: 302, headers: { Location: 'http://api.acme.test/next' } });
     }
-    return new Response('should not be reached', { status: 200 });
+    return new Response('ok', { status: 200 });
   };
 
+  const res = await replayRequest(
+    { method: 'GET', url: 'https://api.acme.test/start', headers: { Authorization: 'Bearer secret' }, body: null },
+    { fetchImpl },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].headers.Authorization, undefined);
+});
+
+test('replayRequest rejects HTTPS to HTTP redirects that retain a request body unless allowed', async () => {
+  const makeFetch = (calls) => async (url, options) => {
+    calls.push({ url, headers: options.headers, body: options.body });
+    if (url === 'https://api.acme.test/start') {
+      return new Response(null, { status: 307, headers: { Location: 'http://other.test/next' } });
+    }
+    return new Response('ok', { status: 200 });
+  };
+
+  const rejectingCalls = [];
   await assert.rejects(
     replayRequest(
-      { method: 'GET', url: 'https://api.acme.test/start', headers: { Authorization: 'Bearer secret' }, body: null },
+      {
+        method: 'POST',
+        url: 'https://api.acme.test/start',
+        headers: { Authorization: 'Bearer secret', 'Content-Type': 'text/plain' },
+        body: 'refresh_token=secret',
+      },
+      { fetchImpl: makeFetch(rejectingCalls) },
+    ),
+    (err) => {
+      assert.equal(err.code, 'REPLAY_INSECURE_CREDENTIALS');
+      assert.match(err.message, /HTTPS|plaintext|credentials/i);
+      return true;
+    },
+  );
+  assert.equal(rejectingCalls.length, 1);
+
+  const allowedCalls = [];
+  const res = await replayRequest(
+    {
+      method: 'POST',
+      url: 'https://api.acme.test/start',
+      headers: { Authorization: 'Bearer secret', 'Content-Type': 'text/plain' },
+      body: 'refresh_token=secret',
+    },
+    { fetchImpl: makeFetch(allowedCalls), allowInsecureCredentials: true },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(allowedCalls.length, 2);
+  assert.equal(allowedCalls[1].url, 'http://other.test/next');
+  assert.equal(allowedCalls[1].headers.Authorization, undefined);
+  assert.equal(allowedCalls[1].body, 'refresh_token=secret');
+});
+
+test('replayRequest allows body-preserving redirect for GET/HEAD that send no body', async () => {
+  for (const method of ['GET', 'HEAD']) {
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, options });
+      if (url === 'https://api.acme.test/start') {
+        return new Response(null, { status: 307, headers: { Location: 'http://other.test/next' } });
+      }
+      return new Response('ok', { status: 200 });
+    };
+    const res = await replayRequest(
+      { method, url: 'https://api.acme.test/start', headers: { Authorization: 'Bearer secret' }, body: 'ignored' },
+      { fetchImpl },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].options.body, undefined);
+    assert.equal(calls[1].options.headers.Authorization, undefined);
+  }
+});
+
+test('replayRequest treats API key headers as credentials for plaintext checks', async () => {
+  const fetchImpl = async () => new Response('ok', { status: 200 });
+  await assert.rejects(
+    replayRequest(
+      { method: 'GET', url: 'http://api.acme.test/x', headers: { 'X-API-Key': 'key123' }, body: null },
       { fetchImpl },
     ),
     (err) => {
       assert.equal(err.code, 'REPLAY_INSECURE_CREDENTIALS');
-      assert.match(err.message, /HTTPS|credentials/i);
       return true;
     },
   );
+});
+
+test('replayRequest rejects plaintext redirect that retains a custom API key header', async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url === 'https://api.acme.test/start') {
+      return new Response(null, { status: 302, headers: { Location: 'http://other.test/next' } });
+    }
+    return new Response('ok', { status: 200 });
+  };
+  await assert.rejects(
+    replayRequest(
+      {
+        method: 'GET',
+        url: 'https://api.acme.test/start',
+        headers: { Authorization: 'Bearer secret', 'X-API-Key': 'key123' },
+        body: null,
+      },
+      { fetchImpl },
+    ),
+    (err) => {
+      assert.equal(err.code, 'REPLAY_INSECURE_CREDENTIALS');
+      assert.match(err.message, /plaintext|HTTPS|credentials/i);
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1);
 });

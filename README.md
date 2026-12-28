@@ -190,7 +190,7 @@ mvbounty recon openapi openapi.json
 mvbounty recon search "site:acme.test api docs" --provider keenable
 
 # Duplicate check, IDOR, race, monitor, sandbox PoC
-mvbounty dedupe reports/idor-invoice.json --corpus disclosures --online --provider auto
+mvbounty dedupe reports/idor-invoice.json --corpus disclosures --online --provider auto  # local + HackerOne Hacktivity GraphQL + Keenable
 mvbounty idor idor-config.json
 mvbounty race race-config.json
 mvbounty monitor snapshots/acme.json recon/acme.json
@@ -273,6 +273,7 @@ src/poc.js          E2B PoC execution with program scope egress allowlist
 src/presubmit.js    pre-submit quality gate (cleanliness, scope, dedupe, H1 eligibility)
 src/submit.js       HackerOne / Bugcrowd / webhook submission API (dry-run)
 src/browser.js      headless Chrome via CDP (zero-dep)
+src/terminal.js     terminal-safe output sanitizer (ANSI/OSC + C0/C1 controls)
 src/packs.js        loader for extra pattern packs (Java/C#/Ruby + Claude-BugHunter)
 src/providers/      optional Firecrawl, Keenable, E2B, Semgrep, Nuclei adapters (HTTP + local-binary)
 src/runtime.js      program argument resolver

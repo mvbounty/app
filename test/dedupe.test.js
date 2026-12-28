@@ -209,11 +209,18 @@ test('buildHackerOneSearchQuery builds a serializable GraphQL request body', () 
   const body = buildHackerOneSearchQuery('ssrf webhook', 3);
   assert.equal(typeof body.query, 'string');
   assert.match(body.query, /search\(/);
-  assert.match(body.query, /search\(query: \$query, first: \$limit\)/);
-  assert.ok(!body.query.includes('index:'), 'search does not accept an index argument');
+  assert.match(body.query, /search\(index: CompleteHacktivityReportIndex, query_string: \$query, first: \$limit\)/);
+  assert.match(body.query, /\.\.\. on HacktivityDocument/);
+  assert.match(body.query, /\b_id\b/);
   assert.match(body.query, /\bid\b/);
   assert.match(body.query, /\btitle\b/);
   assert.match(body.query, /\burl\b/);
+  assert.match(body.query, /\bseverity_rating\b/);
+  assert.match(body.query, /\bdisclosed_at\b/);
+  assert.match(body.query, /\breport\s*\{/);
+  assert.match(body.query, /\bteam\s*\{/);
+  assert.match(body.query, /\bhandle\b/);
+  assert.match(body.query, /\bname\b/);
   assert.deepEqual(body.variables, { query: 'ssrf webhook', limit: 3 });
   const parsed = JSON.parse(JSON.stringify(body));
   assert.equal(parsed.variables.query, 'ssrf webhook');
@@ -253,6 +260,46 @@ test('checkOnline parses edges defensively and sends a POST GraphQL request', as
   assert.deepEqual(result.matches, [
     { id: '10', title: 'SSRF in webhook', url: 'https://hackerone.com/reports/10', severity: 'high', disclosed_at: '2024-01-01T00:00:00Z' },
     { id: '11', title: 'XSS in profile', url: 'https://hackerone.com/reports/11', severity: 'low' },
+  ]);
+});
+
+test('checkOnline parses HacktivityDocument nodes with nested report and team', async () => {
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      data: {
+        search: {
+          edges: [
+            {
+              node: {
+                id: '200',
+                _id: '300',
+                severity_rating: 'high',
+                disclosed_at: '2024-02-02T00:00:00Z',
+                report: { title: 'SSRF in image proxy', url: 'https://hackerone.com/reports/200' },
+                team: { handle: 'acme', name: 'Acme Corp' },
+              },
+            },
+            { node: { _id: '201', report: { title: 'No report id' } } },
+          ],
+        },
+      },
+    }),
+  });
+  const result = await checkOnline({ query: 'ssrf', fetchImpl, limit: 5 });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.matches, [
+    {
+      id: '200',
+      title: 'SSRF in image proxy',
+      url: 'https://hackerone.com/reports/200',
+      severity: 'high',
+      disclosed_at: '2024-02-02T00:00:00Z',
+      team_handle: 'acme',
+      team_name: 'Acme Corp',
+    },
+    { id: '201', title: 'No report id' },
   ]);
 });
 
@@ -320,6 +367,18 @@ test('checkOnline fails open on HTTP errors, network errors, bad JSON and odd sh
   assert.equal(graphqlError.ok, false);
   assert.equal(graphqlError.error, 'rate limited');
   assert.deepEqual(graphqlError.matches, []);
+
+  const graphqlErrorWithNullSearch = await checkOnline({
+    query: 'ssrf',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: { search: null }, errors: [{ message: 'Field search is missing required arguments' }] }),
+    }),
+  });
+  assert.equal(graphqlErrorWithNullSearch.ok, false);
+  assert.match(graphqlErrorWithNullSearch.error, /missing required arguments/);
+  assert.deepEqual(graphqlErrorWithNullSearch.matches, []);
 
   const nullResponse = await checkOnline({ query: 'ssrf', fetchImpl: async () => null });
   assert.equal(nullResponse.ok, false);

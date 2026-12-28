@@ -351,6 +351,35 @@ test('e2b runPoC sends allowlist, runs create/run/kill in order and returns norm
   assert.equal(typeof result.durationMs, 'number');
 });
 
+test('e2b runPoC bounds runCode timeout by the created sandbox TTL', async () => {
+  for (const timeoutMs of [5000, 100000]) {
+    const calls = [];
+    const client = createE2bClient({
+      apiKey: 'e2b-secret',
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init });
+        if (url.endsWith('/v2/sandboxes')) {
+          return jsonResponse({ sandboxID: 'sbx_ttl', envdAccessToken: 'tok_ttl' }, 201);
+        }
+        if (url.endsWith('/process.Process/Start')) {
+          return connectResponse([{ end: { exitCode: 0, exited: true } }]);
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    await client.runPoC({ code: 'print(1)', timeoutMs });
+
+    const createBody = JSON.parse(calls[0].init.body);
+    const ttlMs = createBody.timeout * 1000;
+    const runTimeoutMs = Number(calls[1].init.headers['Connect-Timeout-Ms']);
+    assert.equal(createBody.timeout, Math.ceil(Math.max(timeoutMs + 30000, 60000) / 1000));
+    assert.ok(runTimeoutMs <= timeoutMs);
+    assert.ok(runTimeoutMs + 5000 <= ttlMs, `run ${runTimeoutMs} + overhead must fit in ttl ${ttlMs}`);
+    assert.equal(calls.at(-1).init.method, 'DELETE');
+  }
+});
+
 test('e2b runPoC without domains keeps internet off and still kills sandbox on run failure', async () => {
   const calls = [];
   const client = createE2bClient({

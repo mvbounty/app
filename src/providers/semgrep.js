@@ -7,13 +7,15 @@
  * CLI assumptions (semgrep >= 1.x):
  * - Args: `semgrep scan --json --quiet --metrics off --disable-version-check
  *   --config <cfg> [--severity <sev>] [--exclude <pat>] [--max-target-bytes <n>]
- *   [extraArgs...] <target>`.
+ *   [extraArgs...] -- <target>`.
  * - `--config` is repeated for every entry in `configs` (path or registry id,
  *   default `p/security-audit`).
  * - `--severity` is passed through verbatim when a string (e.g. "ERROR" or
  *   "ERROR,WARNING"); when an array is supplied the flag is repeated for each
  *   entry. The value is not validated or rewritten.
  * - `--exclude` is repeated for every pattern (string or array accepted).
+ * - `--` terminates options immediately before the target so targets starting
+ *   with '-' are never parsed as flags; `extraArgs` stay before the terminator.
  * - Semgrep writes findings to stdout as `{ results: [...], errors: [...] }`.
  *   Some versions exit non-zero when scan errors occur while still printing
  *   valid JSON; valid JSON containing a `results` array is therefore accepted
@@ -110,7 +112,8 @@ function tail(value, max = 500) {
 
 /**
  * Build the argv passed to the semgrep binary (without the binary itself).
- * The target is always last and is required.
+ * The target is always last, preceded by `--` to prevent option injection,
+ * and is required.
  */
 export function buildSemgrepArgs({
   target,
@@ -159,7 +162,7 @@ export function buildSemgrepArgs({
     if (extra !== undefined && extra !== null) args.push(String(extra));
   }
 
-  args.push(target);
+  args.push('--', target);
   return args;
 }
 

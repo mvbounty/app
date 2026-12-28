@@ -100,7 +100,7 @@ test('exportSubmissions csv escapes fields and filters by status/program', () =>
 test('exportSubmissions csv neutralizes formula-leading cells', () => {
   const { dir, file } = tempLedger();
   try {
-    const cells = ['=1+1', '+cmd', '-2+3', '@SUM(A1)', '\ttab', '\rcr'];
+    const cells = ['=1+1', '+cmd', '-2+3', '@SUM(A1)', '\ttab', '\rcr', ' =1+1', '  @SUM(A1)', ' -2+3', '\t=1+1'];
     for (const title of cells) {
       addSubmission({ program: 'acme', title, status: 'submitted' }, { file });
     }
@@ -109,6 +109,9 @@ test('exportSubmissions csv neutralizes formula-leading cells', () => {
       assert.ok(csv.includes(`'${cell}`), `expected neutralized cell ${JSON.stringify(cell)}`);
     }
     assert.ok(!/(^|,)(=1\+1|\+cmd|-2\+3|@SUM)/.test(csv), 'formula cells must not start a field directly');
+    assert.ok(!/(^|,)\s+[=+\-@]/.test(csv), 'whitespace-prefixed formulas must be neutralized');
+    assert.ok(csv.includes("' =1+1"), 'leading space formula gets an apostrophe');
+    assert.ok(csv.includes("'  @SUM(A1)"), 'multiple leading spaces formula gets an apostrophe');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -44,8 +44,13 @@ function tempDir() {
 }
 
 test('loads the curated Java/.NET/Ruby pack with normalized entries', () => {
-  const entries = loadPackEntries();
-  assert.ok(entries.length >= 24, `expected >= 24 entries, got ${entries.length}`);
+  const allEntries = loadPackEntries();
+  const entries = allEntries.filter((entry) => entry.pack === 'java-dotnet-ruby.jsonl');
+  assert.ok(entries.length >= 24, `expected >= 24 curated entries, got ${entries.length}`);
+  assert.ok(
+    allEntries.some((entry) => entry.pack === 'claude-bughunter.jsonl'),
+    'expected the Claude-BugHunter pack to load alongside the curated pack',
+  );
   assert.equal(DEFAULT_PACKS_DIR, path.resolve(DEFAULT_PACKS_DIR));
 
   const byLanguage = {};
@@ -78,7 +83,7 @@ test('loads the curated Java/.NET/Ruby pack with normalized entries', () => {
 });
 
 test('covers the expected Java, C# and Ruby pattern classes', () => {
-  const entries = loadPackEntries();
+  const entries = loadPackEntries().filter((entry) => entry.pack === 'java-dotnet-ruby.jsonl');
   const classes = new Set(entries.map((e) => `${e.language}:${e.class}`));
   for (const expected of [
     'Java:spring-spel-injection',

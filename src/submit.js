@@ -266,8 +266,10 @@ export function hackerOneReportBody(report = {}, credentials = {}) {
   };
   const impact = toText(report.impact) || toText(report.summary) || 'Refer to the vulnerability information.';
   attributes.impact = impact;
-  if (credentials.weaknessId !== undefined && credentials.weaknessId !== null && credentials.weaknessId !== '') {
-    attributes.weakness_id = credentials.weaknessId;
+  const weaknessRaw = credentials.weaknessId ?? credentials.weakness_id ?? report.weakness_id ?? report.weaknessId;
+  if (weaknessRaw !== undefined && weaknessRaw !== null && String(weaknessRaw).trim() !== '') {
+    const numericWeakness = Number(weaknessRaw);
+    attributes.weakness_id = Number.isInteger(numericWeakness) ? numericWeakness : weaknessRaw;
   }
   const structuredScopeRaw = credentials.structuredScopeId ?? credentials.structured_scope_id ?? report.structured_scope_id ?? report.structuredScopeId;
   if (structuredScopeRaw !== undefined && structuredScopeRaw !== null && String(structuredScopeRaw).trim() !== '') {

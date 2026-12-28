@@ -72,6 +72,10 @@ test('hackerOneReportBody builds H1 attributes with optional weakness_id and imp
   assert.equal(withWeakness.impact, report.impact);
   assert.equal(withWeakness.weakness_id, 639);
 
+  const fromReport = hackerOneReportBody({ ...report, weakness_id: '639' }, {});
+  assert.equal(fromReport.weakness_id, 639);
+  const fromReportCamel = hackerOneReportBody({ ...report, weaknessId: 79 }, {});
+  assert.equal(fromReportCamel.weakness_id, 79);
   const noWeakness = hackerOneReportBody(report, {});
   assert.equal(noWeakness.team_handle, 'acme');
   assert.equal(noWeakness.impact, report.impact);

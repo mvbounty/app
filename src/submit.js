@@ -333,7 +333,7 @@ export function buildSubmissionPayload(platform, report = {}, credentials = {}) 
     else if (/^[1-5]$/.test(severityKey)) severityCode = Number(severityKey);
     else if (Object.hasOwn(BUGCROWD_SEVERITY_MAP, severityKey)) severityCode = BUGCROWD_SEVERITY_MAP[severityKey];
     if (severityCode !== undefined) attributes.severity = severityCode;
-    const cvssVector = toText(report.cvss_vector);
+    const cvssVector = toText(report.cvss_vector) || toText(report.cvss);
     if (/^CVSS:(3\.[01]|4\.0)\//.test(cvssVector)) attributes.cvss_string = cvssVector;
     const vrtId = toText(report.vrt_id) || toText(credentials.vrtId);
     if (vrtId) attributes.vrt_id = vrtId;

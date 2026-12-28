@@ -181,3 +181,10 @@ test('formatScan renders a summary and candidate rows', () => {
   const empty = formatScan({ findings: [], stats: { scannedFiles: 0, skippedFiles: 0, chunks: 0, candidates: 0, durationMs: 1 } });
   assert.match(empty, /No candidates\./);
 });
+
+test('TypeScript files also retrieve JavaScript bank patterns', () => {
+  const scanner = createScanner(banks);
+  const source = fs.readFileSync(path.join(fixture.repoDir, 'app.js'), 'utf8');
+  const hits = scanner.scanText(source, { file: 'app.ts', minScore: 0.2, perFile: 5 });
+  assert.ok(hits.some((hit) => hit.pattern.id === 'pb-test-exec-injection'));
+});

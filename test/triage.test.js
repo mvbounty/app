@@ -200,6 +200,8 @@ test('draftFromFinding normalizes severity values', () => {
     ['info', 'Info'],
     ['None', 'Info'],
     ['severe', ''],
+    ['constructor', ''],
+    ['__proto__', ''],
     ['', ''],
     [undefined, ''],
   ];
@@ -214,6 +216,7 @@ test('draftFromFinding maps categories to CWEs and validates CVSS vectors', () =
     injection: 'CWE-74',
     'access-control': 'CWE-639',
     auth: 'CWE-287',
+    authorization: 'CWE-862',
     ssrf: 'CWE-918',
     'path-traversal': 'CWE-22',
     csrf: 'CWE-352',

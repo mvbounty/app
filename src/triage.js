@@ -45,7 +45,7 @@ const CWE_BY_CATEGORY = {
   'access-control': 'CWE-639',
   auth: 'CWE-287',
   authentication: 'CWE-287',
-  authorization: 'CWE-287',
+  authorization: 'CWE-862',
   ssrf: 'CWE-918',
   'path-traversal': 'CWE-22',
   csrf: 'CWE-352',
@@ -167,7 +167,7 @@ function cleanString(value) {
 function normalizeSeverity(value) {
   const key = asString(value).trim().toLowerCase();
   if (!key) return '';
-  return SEVERITY_MAP[key] ?? '';
+  return Object.hasOwn(SEVERITY_MAP, key) ? SEVERITY_MAP[key] : '';
 }
 
 function normalizeCvss(value, { requirePrefix = false } = {}) {

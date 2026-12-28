@@ -44,7 +44,7 @@ export const SCAN_EXTENSIONS = {
 // Languages whose patterns also apply to the file's language.
 const LANGUAGE_FAMILY = {
   JavaScript: ['JavaScript', 'TypeScript'],
-  TypeScript: ['TypeScript'],
+  TypeScript: ['TypeScript', 'JavaScript'],
   Python: ['Python'],
   Go: ['Go'],
   Rust: ['Rust'],

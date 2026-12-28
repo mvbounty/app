@@ -637,4 +637,29 @@ test('hackerone payload supports baseUrl override and always includes impact', (
   );
   assert.equal(payload.url, 'http://127.0.0.1:9000/v1/hackers/reports');
   assert.equal(payload.body.data.attributes.impact, 'Refer to the vulnerability information.');
+  assert.throws(
+    () => buildSubmissionPayload('hackerone', report, { username: 'a', token: 'b', baseUrl: 'http://api.example.test' }),
+    /must be https/,
+  );
+});
+
+test('Bugcrowd cvss_string falls back to report.cvss when it holds a vector', () => {
+  const payload = buildSubmissionPayload(
+    'bugcrowd',
+    { ...report, cvss_vector: '', cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' },
+    { token: 't', programId: 'acme-program' },
+  );
+  assert.equal(payload.body.data.attributes.cvss_string, 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H');
+
+  const numeric = buildSubmissionPayload('bugcrowd', { ...report, cvss_vector: '', cvss: '7.5' }, { token: 't', programId: 'p' });
+  assert.ok(!('cvss_string' in numeric.body.data.attributes));
+
+  assert.throws(
+    () => buildSubmissionPayload('bugcrowd', report, { token: 't', programId: 'p', baseUrl: 'http://api.example.test' }),
+    /must be https/,
+  );
+  assert.throws(
+    () => buildSubmissionPayload('webhook', report, { webhookUrl: 'ftp://hooks.example.test/x' }),
+    /must be http/,
+  );
 });

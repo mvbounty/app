@@ -3,7 +3,20 @@ import path from 'node:path';
 import { ScopeError, createEgressGuard } from './scope.js';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const CREDENTIAL_HEADER_NAMES = new Set(['authorization', 'cookie']);
+const CREDENTIAL_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'api-key',
+  'x-auth-token',
+  'x-access-token',
+  'x-session-token',
+  'x-api-token',
+  'x-csrf-token',
+  'x-xsrf-token',
+  'x-amz-security-token',
+]);
 const ORIGIN_BOUND_HEADER_NAMES = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
 // Curl flags that consume the following argument (or an attached value for
@@ -87,21 +100,7 @@ const SHORT_OPTIONS_WITH_VALUE = new Set([
 ]);
 
 // Headers whose values should be masked when rendering evidence markdown.
-const SENSITIVE_EVIDENCE_HEADER_NAMES = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'x-api-key',
-  'api-key',
-  'x-auth-token',
-  'x-access-token',
-  'x-session-token',
-  'x-api-token',
-  'x-csrf-token',
-  'x-xsrf-token',
-  'x-amz-security-token',
-]);
+const SENSITIVE_EVIDENCE_HEADER_NAMES = new Set([...CREDENTIAL_HEADER_NAMES, 'set-cookie']);
 
 /**
  * Return a copy of `headers` with credential header values masked for evidence
@@ -950,6 +949,33 @@ export async function replayRequest(request, options = {}) {
       if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
         throw new Error(`unsupported redirect URL scheme: ${nextUrl.protocol}`);
       }
+      // A redirect that preserves the method/body (307/308) still transmits
+      // the request body over plaintext when downgrading to HTTP, even after
+      // origin-bound credential headers are stripped.
+      const retainsBody = status !== 301 && status !== 302 && status !== 303;
+      if (
+        !allowInsecureCredentials &&
+        currentUrl.protocol === 'https:' &&
+        nextUrl.protocol === 'http:' &&
+        retainsBody &&
+        method !== 'GET' &&
+        method !== 'HEAD' &&
+        body !== null &&
+        !isLoopbackHostname(nextUrl.hostname)
+      ) {
+        const err = new Error(
+          `refusing to forward request body over plaintext HTTP to ${nextUrl.host}; use HTTPS or set allowInsecureCredentials: true`,
+        );
+        err.code = 'REPLAY_INSECURE_CREDENTIALS';
+        throw err;
+      }
+      // Origin-bound credentials are not forwarded across origins, so strip
+      // them before validating the next hop: otherwise an https→http
+      // redirect to another origin would be rejected even though the next
+      // hop would not receive those credentials.
+      if (nextUrl.origin !== currentUrl.origin) {
+        stripOriginBoundCredentials(headers);
+      }
       assertSecureCredentials(nextUrl, headers, allowInsecureCredentials);
       if (guard) {
         try {
@@ -977,9 +1003,6 @@ export async function replayRequest(request, options = {}) {
         method = 'GET';
         body = null;
         stripBodyHeaders(headers);
-      }
-      if (nextUrl.origin !== currentUrl.origin) {
-        stripOriginBoundCredentials(headers);
       }
       currentUrl = nextUrl;
       redirects += 1;

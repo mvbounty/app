@@ -340,15 +340,19 @@ export function createFirecrawlClient({
 
     const deadline = Date.now() + timeoutMs;
     const authHeaders = { Authorization: `Bearer ${key}`, Accept: 'application/json' };
+    const baseParsed = new URL(base);
+    const baseOrigin = baseParsed.origin;
+    const basePath = baseParsed.pathname.replace(/\/+$/, '');
     let lastBody = null;
 
+    let currentUrl = `${base}/v2/crawl/${encodeURIComponent(id)}`;
     while (true) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         throw new FirecrawlError(`Firecrawl crawl ${id} timed out after ${timeoutMs}ms`, { status: undefined, body: lastBody });
       }
       const pollReq = {
-        url: `${base}/v2/crawl/${encodeURIComponent(id)}`,
+        url: currentUrl,
         init: {
           method: 'GET',
           headers: authHeaders,
@@ -367,33 +371,42 @@ export function createFirecrawlClient({
       const done = parsed.status === 'completed' || (!parsed.status && parsed.data !== null);
       if (done) {
         let pages = (parsed.data || []).map(normalizeCrawlPage);
-        const baseOrigin = new URL(base).origin;
         let nextUrl = parsed.next;
-        const seenNext = new Set();
+        const seenNext = new Set([currentUrl]);
         for (let guard = 0; nextUrl && guard < 50; guard += 1) {
           let resolvedNext;
           try {
-            resolvedNext = new URL(String(nextUrl), `${base}/`);
+            // Resolve relative pagination links against the current crawl URL
+            // so path-prefixed base URLs (e.g. https://proxy.test/firecrawl)
+            // keep their prefix.
+            resolvedNext = new URL(String(nextUrl), currentUrl);
           } catch {
             throw new FirecrawlError(
               `Firecrawl crawl ${id} returned invalid next URL: ${nextUrl}`,
               { status: 200, body },
             );
           }
-          if (resolvedNext.origin !== baseOrigin) {
+          const outsideBasePath =
+            basePath !== '' && resolvedNext.pathname !== basePath && !resolvedNext.pathname.startsWith(`${basePath}/`);
+          if (resolvedNext.origin !== baseOrigin || outsideBasePath) {
             throw new FirecrawlError(
-              `Firecrawl crawl ${id} returned cross-origin next URL: ${resolvedNext.href}`,
+              `Firecrawl crawl ${id} returned cross-origin or outside-base-path next URL: ${resolvedNext.href}`,
               { status: 200, body },
             );
           }
           if (seenNext.has(resolvedNext.href)) break;
           seenNext.add(resolvedNext.href);
+          const remainingNext = deadline - Date.now();
+          if (remainingNext <= 0) {
+            throw new FirecrawlError(`Firecrawl crawl ${id} timed out after ${timeoutMs}ms`, { status: undefined, body: lastBody });
+          }
+          currentUrl = resolvedNext.href;
           const nextReq = {
             url: resolvedNext.href,
             init: {
               method: 'GET',
               headers: authHeaders,
-              signal: AbortSignal.timeout(30000),
+              signal: AbortSignal.timeout(Math.min(remainingNext, 30000)),
             },
           };
           const nextBody = await send(nextReq, 'GET', `/v2/crawl/${id}`);

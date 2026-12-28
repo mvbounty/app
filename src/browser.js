@@ -383,6 +383,12 @@ function formatRemoteObject(arg) {
   return arg.description ?? arg.unserializableValue ?? arg.type ?? '';
 }
 
+/** Resolve a screenshot destination to an absolute path, or null when unset/empty. */
+export function resolveScreenshotPath(screenshotPath) {
+  if (typeof screenshotPath !== 'string' || !screenshotPath.trim()) return null;
+  return path.resolve(screenshotPath);
+}
+
 export async function visitPage(
   url,
   { timeoutMs = 20000, screenshotPath, captureNetwork = true, captureConsole = true } = {},
@@ -538,9 +544,12 @@ export async function visitPage(
     } catch {
       screenshot = null;
     }
-    if (screenshotPath && screenshot) {
-      fs.mkdirSync(path.dirname(path.resolve(screenshotPath)), { recursive: true });
-      fs.writeFileSync(screenshotPath, screenshot);
+    if (screenshot) {
+      const resolvedScreenshotPath = resolveScreenshotPath(screenshotPath);
+      if (resolvedScreenshotPath) {
+        fs.mkdirSync(path.dirname(resolvedScreenshotPath), { recursive: true });
+        fs.writeFileSync(resolvedScreenshotPath, screenshot);
+      }
     }
 
     return {

@@ -278,16 +278,27 @@ export function findDuplicates(query, corpus, { top = 5, threshold = 0.3 } = {})
   return results.slice(0, max);
 }
 
-// Hacktivity search. The HackerOne GraphQL schema is not formally public, so
-// we request only the minimal fields known to be accepted by `search`, and the
-// response parser below accepts several field spellings and shapes.
+// Hacktivity search. HackerOne's `search` field requires an `index` argument;
+// `CompleteHacktivityReportIndex` searches disclosed reports and returns
+// HacktivityDocument nodes nested under `edges`.
 const HACKERONE_SEARCH_QUERY = `query HacktivitySearch($query: String!, $limit: Int!) {
-  search(query: $query, first: $limit) {
+  search(index: CompleteHacktivityReportIndex, query_string: $query, first: $limit) {
     edges {
       node {
-        id
-        title
-        url
+        ... on HacktivityDocument {
+          id
+          _id
+          severity_rating
+          disclosed_at
+          report {
+            title
+            url
+          }
+          team {
+            handle
+            name
+          }
+        }
       }
     }
   }
@@ -330,15 +341,22 @@ function extractHackerOneMatches(payload, limit) {
   }
   const matches = [];
   for (const node of nodes) {
-    const id = node.id ?? node._id ?? node.report_id ?? '';
-    const title = node.title ?? node.name ?? '';
-    const url = node.url ?? (node.url_path ? `https://hackerone.com${node.url_path}` : '');
+    const report = node.report && typeof node.report === 'object' ? node.report : {};
+    const team = node.team && typeof node.team === 'object' ? node.team : {};
+    const id = node.id ?? node._id ?? report.id ?? node.report_id ?? '';
+    const title = node.title ?? report.title ?? node.name ?? '';
+    const nodeUrl = node.url ?? report.url;
+    const url = nodeUrl ?? (node.url_path ? `https://hackerone.com${node.url_path}` : '');
     const severity = node.severity ?? node.severity_rating ?? '';
     const disclosedAt = node.disclosed_at ?? '';
+    const teamHandle = team.handle ?? node.team_handle ?? '';
+    const teamName = team.name ?? node.team_name ?? '';
     const match = { id: String(id), title: String(title) };
     if (url) match.url = String(url);
     if (severity) match.severity = String(severity);
     if (disclosedAt) match.disclosed_at = String(disclosedAt);
+    if (teamHandle) match.team_handle = String(teamHandle);
+    if (teamName) match.team_name = String(teamName);
     if (match.id || match.title) matches.push(match);
     if (matches.length >= limit) break;
   }

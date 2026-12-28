@@ -490,9 +490,14 @@ export function createE2bClient({
     // allowedDomains therefore enables internet access automatically.
     const internet = Boolean(allowInternet || domains.length > 0);
     const startedAt = Date.now();
+    // Sandbox TTL (ms) is derived once from timeoutMs and covers create/run
+    // HTTP overhead plus the execution timeout. The run request is explicitly
+    // bounded so it can never outlive the sandbox TTL.
+    const sandboxTtlMs = Math.max(timeoutMs + 30000, 60000);
+    const runTimeoutMs = Math.max(1, Math.min(timeoutMs, sandboxTtlMs - 5000));
     const createOptions = {
       templateId: templateId ?? defaultTemplateId,
-      timeoutMs: Math.max(timeoutMs + 30000, 60000),
+      timeoutMs: sandboxTtlMs,
       allowInternet: internet,
       allowedDomains: domains,
       envVars,
@@ -501,7 +506,7 @@ export function createE2bClient({
 
     const { sandboxId } = await createSandbox(createOptions);
     try {
-      const run = await runCode(sandboxId, { code, language, timeoutMs, cwd, token });
+      const run = await runCode(sandboxId, { code, language, timeoutMs: runTimeoutMs, cwd, token });
       const out = {
         sandboxId,
         stdout: run.stdout,

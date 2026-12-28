@@ -204,6 +204,27 @@ test('scope entries accept a single trailing slash and URL forms', () => {
   assert.equal(hostMatches('api.acme.test:8443/', 'api.acme.test:9443'), false);
 });
 
+test('hostMatches applies default URL ports consistently with matchScope', () => {
+  assert.equal(hostMatches('api.acme.test:443', 'https://api.acme.test'), true);
+  assert.equal(hostMatches('api.acme.test:443', 'https://api.acme.test:443/x'), true);
+  assert.equal(hostMatches('api.acme.test:80', 'http://api.acme.test/x'), true);
+  assert.equal(hostMatches('api.acme.test:80', 'api.acme.test'), false);
+  assert.equal(hostMatches('api.acme.test:443', 'http://api.acme.test/x'), false);
+  assert.equal(hostMatches('api.acme.test', 'https://api.acme.test'), true);
+  assert.equal(hostMatches('api.acme.test', 'http://api.acme.test'), true);
+  assert.equal(hostMatches('api.acme.test:8443', 'api.acme.test'), false);
+  assert.equal(hostMatches('api.acme.test:8443', 'https://api.acme.test:8443'), true);
+  assert.equal(hostMatches('api.acme.test:8443', 'https://api.acme.test'), false);
+
+  for (const target of ['https://api.acme.test/x', 'http://api.acme.test/x', 'api.acme.test']) {
+    for (const pattern of ['api.acme.test', 'api.acme.test:443', 'api.acme.test:80', 'api.acme.test:8443']) {
+      const direct = hostMatches(pattern, target);
+      const scoped = matchScope({ in: [pattern] }, target).inScope;
+      assert.equal(direct, scoped, `hostMatches and matchScope disagree for ${pattern} vs ${target}`);
+    }
+  }
+});
+
 test('scope entries reject wildcards in unsupported positions', () => {
   for (const pattern of ['api.*.acme.test', '*.acme.*', 'a*.acme.test', '**..acme.test', 'acme.test.*']) {
     assert.throws(

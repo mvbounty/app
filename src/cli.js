@@ -29,6 +29,7 @@ import { formatScan, scanRepo } from './scan.js';
 import { draftFromFinding, findingsFromAudit, ledgerInputFromDraft, mergeTriage, selectFinding, triageFinding } from './triage.js';
 import { runPoc, runPocFile } from './poc.js';
 import { crawlAuto } from './crawl-auto.js';
+import { safeText, sanitizeConsoleArg } from './terminal.js';
 
 const ENV_FILE = path.join(REPO_ROOT, '.env');
 try {
@@ -37,21 +38,8 @@ try {
   // A malformed .env must not break the CLI; real env vars still work.
 }
 
-// Remote data (audit findings, crawled pages, API responses) is printed to a
-// terminal: strip C0 control characters except newline/tab so untrusted text
-// cannot inject ANSI escapes or overwrite lines.
-const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-function safeText(value) {
-  return String(value ?? '').replace(CONTROL_CHARS, '?');
-}
-function sanitizeConsoleArg(arg) {
-  if (typeof arg === 'string') return safeText(arg);
-  if (Array.isArray(arg)) return arg.map(sanitizeConsoleArg);
-  if (arg && typeof arg === 'object' && Object.getPrototypeOf(arg) === Object.prototype) {
-    return Object.fromEntries(Object.entries(arg).map(([key, value]) => [key, sanitizeConsoleArg(value)]));
-  }
-  return arg;
-}
+// Sanitize strings, arrays and plain objects passed to console so untrusted
+// remote text cannot inject ANSI/OSC escapes or overwrite terminal lines.
 const rawConsoleLog = console.log.bind(console);
 const rawConsoleError = console.error.bind(console);
 console.log = (...args) => rawConsoleLog(...args.map(sanitizeConsoleArg));
@@ -1566,7 +1554,7 @@ async function cmdAudit(positionals, values) {
     console.error(`collected ${collected.total} files${collected.truncated ? ' (truncated at max files)' : ''}, skipped ${collected.skipped}`);
   } else {
     const source = /^[\w.-]+\/[\w.-]+$/.test(target) ? `https://github.com/${target}` : target;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source) && !/^(https?|ssh):\/\/(?:[^@/]+@)?(?:www\.)?github\.com\//i.test(source) && !/^git@github\.com:/i.test(source)) {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source) && !/^(https?|ssh):\/\/(?:www\.)?github\.com\//i.test(source) && !/^git@github\.com:/i.test(source)) {
       fail(`unsupported repository URL (only GitHub is supported): ${target}`);
     }
     const imported = await importRepo(source, {

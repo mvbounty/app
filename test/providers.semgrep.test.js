@@ -99,7 +99,7 @@ const SAMPLE = {
 test('buildSemgrepArgs builds default and custom argv with target last', () => {
   assert.deepEqual(buildSemgrepArgs({ target: 'src' }), [
     'scan', '--json', '--quiet', '--metrics', 'off', '--disable-version-check',
-    '--config', 'p/security-audit', 'src',
+    '--config', 'p/security-audit', '--', 'src',
   ]);
 
   const args = buildSemgrepArgs({
@@ -118,9 +118,10 @@ test('buildSemgrepArgs builds default and custom argv with target last', () => {
     '--exclude', 'node_modules', '--exclude', '*.test.js',
     '--max-target-bytes', '1048576',
     '--no-git-ignore', '--max-memory', '2048',
-    '/tmp/proj',
+    '--', '/tmp/proj',
   ]);
   assert.equal(args.at(-1), '/tmp/proj');
+  assert.equal(args.at(-2), '--');
 
   const scalar = buildSemgrepArgs({
     target: 'repo',
@@ -133,14 +134,26 @@ test('buildSemgrepArgs builds default and custom argv with target last', () => {
     '--config', 'p/xss',
     '--severity', 'ERROR,WARNING',
     '--exclude', 'dist',
-    'repo',
+    '--', 'repo',
   ]);
 
   // Empty config list falls back to the default registry config.
   assert.deepEqual(buildSemgrepArgs({ target: 'repo', configs: [] }), [
     'scan', '--json', '--quiet', '--metrics', 'off', '--disable-version-check',
-    '--config', 'p/security-audit', 'repo',
+    '--config', 'p/security-audit', '--', 'repo',
   ]);
+});
+
+test('buildSemgrepArgs terminates options with -- before a flag-like target', () => {
+  const args = buildSemgrepArgs({
+    target: '-weird-dir',
+    extraArgs: ['--no-git-ignore'],
+  });
+  assert.deepEqual(args.slice(-2), ['--', '-weird-dir']);
+  assert.equal(args.at(-1), '-weird-dir');
+  assert.equal(args.at(-2), '--');
+  assert.equal(args.indexOf('--'), args.length - 2);
+  assert.equal(args.lastIndexOf('--no-git-ignore'), args.length - 3);
 });
 
 test('buildSemgrepArgs requires a target and SemgrepError carries status/command', () => {

@@ -249,7 +249,7 @@ const EXPORT_COLUMNS = [
 function csvCell(value) {
   let text = value === undefined || value === null ? '' : String(value);
   // Neutralize spreadsheet formula injection while leaving normal values unchanged.
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  if (/^[\t\r]/.test(text) || /^\s*[=+\-@]/.test(text)) text = `'${text}`;
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }

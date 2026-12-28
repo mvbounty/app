@@ -291,6 +291,39 @@ test('firecrawl crawl polls until completed, follows next, and normalizes pages'
   });
 });
 
+test('firecrawl crawl resolves relative next URL against path-prefixed base URL', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (init.method === 'POST') return jsonResponse({ success: true, id: 'crawl_1' });
+    if (url.endsWith('?page=2')) {
+      return jsonResponse({
+        status: 'completed',
+        data: [{ markdown: 'page two', links: [], metadata: { sourceURL: 'https://site.test/2', statusCode: 200 } }],
+        next: null,
+      });
+    }
+    return jsonResponse({
+      status: 'completed',
+      data: [{ markdown: 'page one', links: [], metadata: { sourceURL: 'https://site.test/1', statusCode: 200 } }],
+      next: '?page=2',
+    });
+  };
+  const client = createFirecrawlClient({
+    apiKey: 'fc-secret',
+    baseUrl: 'https://proxy.test/firecrawl',
+    fetchImpl,
+    sleep: async () => {},
+  });
+  const result = await client.crawl('https://site.test', { pollIntervalMs: 0, timeoutMs: 5000 });
+  assert.deepEqual(calls.map((call) => call.url), [
+    'https://proxy.test/firecrawl/v2/crawl',
+    'https://proxy.test/firecrawl/v2/crawl/crawl_1',
+    'https://proxy.test/firecrawl/v2/crawl/crawl_1?page=2',
+  ]);
+  assert.deepEqual(result.pages.map((page) => page.url), ['https://site.test/1', 'https://site.test/2']);
+});
+
 test('firecrawl crawl rejects cross-origin next URL before sending API key', async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {
@@ -318,6 +351,62 @@ test('firecrawl crawl rejects cross-origin next URL before sending API key', asy
   );
   assert.equal(calls.length, 2);
   assert.ok(calls.every((call) => new URL(call.url).origin === 'https://api.firecrawl.dev'));
+});
+
+test('firecrawl crawl rejects same-origin next URL outside base path', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (init.method === 'POST') return jsonResponse({ success: true, id: 'crawl_1' });
+    return jsonResponse({
+      status: 'completed',
+      data: [],
+      next: 'https://proxy.test/other?page=2',
+    });
+  };
+  const client = createFirecrawlClient({
+    apiKey: 'fc-secret',
+    baseUrl: 'https://proxy.test/firecrawl',
+    fetchImpl,
+    sleep: async () => {},
+  });
+  await assert.rejects(
+    () => client.crawl('https://site.test', { pollIntervalMs: 0, timeoutMs: 5000 }),
+    (err) => {
+      assert.ok(err instanceof FirecrawlError);
+      assert.match(err.message, /outside-base-path|cross-origin/i);
+      return true;
+    },
+  );
+  assert.equal(calls.length, 2);
+});
+
+test('firecrawl crawl bounds pagination requests by remaining crawl deadline', async () => {
+  const calls = [];
+  let nextSignal = null;
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (init.method === 'POST') return jsonResponse({ success: true, id: 'crawl_1' });
+    if (url.endsWith('?page=2')) {
+      nextSignal = init.signal;
+      return await new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true });
+      });
+    }
+    return jsonResponse({ status: 'completed', data: [], next: '?page=2' });
+  };
+  const client = createFirecrawlClient({
+    apiKey: 'fc-secret',
+    baseUrl: 'https://proxy.test/firecrawl',
+    fetchImpl,
+    sleep: async () => {},
+  });
+  await assert.rejects(
+    () => client.crawl('https://site.test', { pollIntervalMs: 0, timeoutMs: 40 }),
+    /abort|timed out/i,
+  );
+  assert.equal(calls.length, 3);
+  assert.ok(nextSignal, 'pagination request should receive the crawl deadline signal');
 });
 
 test('firecrawl crawl throws on failed status and on timeout', async () => {

@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findChrome, isChromeAvailable, launchChrome, visitPage } from '../src/browser.js';
+import { findChrome, isChromeAvailable, launchChrome, resolveScreenshotPath, visitPage } from '../src/browser.js';
 
 const chromeAvailable = isChromeAvailable();
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -39,6 +39,18 @@ function startServer() {
 function listChromeTempDirs() {
   return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('mvbounty-chrome-'));
 }
+
+test('resolveScreenshotPath resolves relative paths and ignores empty values', () => {
+  assert.equal(resolveScreenshotPath(''), null);
+  assert.equal(resolveScreenshotPath('   '), null);
+  assert.equal(resolveScreenshotPath(undefined), null);
+  assert.equal(resolveScreenshotPath(null), null);
+  const relative = path.join('tmp', 'nested', 'shot.png');
+  const resolved = resolveScreenshotPath(relative);
+  assert.equal(resolved, path.resolve(relative));
+  assert.ok(path.isAbsolute(resolved));
+  assert.equal(path.dirname(resolved), path.resolve(path.dirname(relative)));
+});
 
 test('findChrome and isChromeAvailable agree', () => {
   const chromePath = findChrome();

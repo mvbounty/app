@@ -1,0 +1,19 @@
+{
+  "name": "mvbounty",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MergeVet bug bounty workbench: curated Bug/Security Bank search, programs, reports, ledger, and MergeVet API client.",
+  "bin": {
+    "mvbounty": "./src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "fetch-data": "bash scripts/fetch-data.sh",
+    "search": "node src/cli.js search",
+    "stats": "node src/cli.js stats"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

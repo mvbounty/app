@@ -390,7 +390,15 @@ test('firecrawl crawl bounds pagination requests by remaining crawl deadline', a
     if (url.endsWith('?page=2')) {
       nextSignal = init.signal;
       return await new Promise((resolve, reject) => {
-        init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true });
+        const keepAlive = setTimeout(() => reject(new Error('mock fetch timed out')), 500);
+        init.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(keepAlive);
+            reject(init.signal.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
       });
     }
     return jsonResponse({ status: 'completed', data: [], next: '?page=2' });

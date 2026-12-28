@@ -1,2 +1,196 @@
 # mvbounty
+
 Bug bounty research and verified proof-of-concept reports.
+
+Internal MergeVet bug bounty workbench: search the curated **Bug Patterns Bank**
+(13,223 patterns) and **Security Patterns Bank** (22,440 patterns) locally,
+track programs, render submission-ready reports, keep a submission ledger, and
+talk to the MergeVet API. Later this moves into `mergevet/app` once proven.
+
+## Requirements
+
+- Node.js >= 20 (no npm dependencies)
+- Bank data in `data/` (gitignored): run `npm run fetch-data`
+
+## Quick start
+
+```bash
+npm run fetch-data          # pull/refresh Bug Bank + Security Bank into ./data
+node src/cli.js stats       # counts per bank/language/category
+node src/cli.js search "ssrf redirect metadata endpoint" --top 5
+node src/cli.js search "innerHTML user input" --bank security --category xss
+node src/cli.js search "sql injection string concat" --lang typescript
+```
+
+`search` is a hybrid retriever (hashed embedding cosine + weighted keyword
+coverage − trap penalty), ported from `veriforgeai/sec-bank`. It loads both
+banks into one index (~1 s cold, cached under `data/.cache/`) and filters by
+bank, language, or category.
+
+## Commands
+
+### Banks
+
+- `mvbounty search <query...> [--bank bug|security] [--lang go] [--category xss] [--top 10] [--min-score 0.3] [--json]`
+- `mvbounty show <pattern-id> [--json]`
+- `mvbounty stats [--categories] [--json]`
+
+### Programs (`programs/<slug>.json`)
+
+```bash
+node src/cli.js program add acme-cloud --name "Acme Cloud" --platform HackerOne \
+  --url https://hackerone.com/acme --scope-in "*.acme.test,api.acme.test" \
+  --scope-out "blog.acme.test"
+node src/cli.js program list
+node src/cli.js program show acme-cloud
+```
+
+### Reports (`templates/report.md`)
+
+```bash
+node src/cli.js report init idor-invoice --program acme-cloud   # writes reports/idor-invoice.json
+# edit reports/idor-invoice.json, then:
+node src/cli.js report render reports/idor-invoice.json --out reports/idor-invoice.md
+```
+
+The template covers Summary, Root cause, Steps to reproduce, Evidence, Impact,
+Remediation, References, plus CVSS/CWE/metadata fields.
+
+### Ledger (`ledger.json`)
+
+```bash
+node src/cli.js ledger add --program acme-cloud --title "IDOR in invoice API" \
+  --asset api.acme.test --severity High --status submitted --report reports/idor-invoice.md
+node src/cli.js ledger list
+node src/cli.js ledger set sub-... --status paid --bounty 500
+node src/cli.js ledger summary
+```
+
+Statuses: `draft`, `submitted`, `triaged`, `duplicate`, `accepted`, `paid`, `rejected`.
+
+### MergeVet API
+
+Uses `MERGEVET_BASE_URL` (default `https://mergevet.com`) and `MERGEVET_API_KEY`
+(required for audit/prove; open review needs no key). Flags `--base-url` and
+`--api-key` override.
+
+```bash
+node src/cli.js api health
+node src/cli.js api banks
+node src/cli.js pr https://github.com/owner/repo/pull/123   # open review + poll
+node src/cli.js pr ./change.diff [--no-wait] [--json]
+MERGEVET_API_KEY=vf_live_... node src/cli.js audit ./target-repo --repo owner/repo
+```
+
+The client (`src/client.js`) also exposes `submitAudit`, `getAudit`,
+`waitForAudit`, `proveFinding`, `provePatchLoop`, and `dedupeAdvisory`.
+
+LLM helper (`src/llm.js`, OpenAI-compatible): `mvbounty ai <prompt...>` uses the
+0G router model `deepseek-v4.1-flash-1214-abliterated` (env `LLM_BASE_URL`,
+`LLM_MODEL`, `LLM_API_KEY`; falls back to `VERIFORGE_AI_MODEL_*`).
+
+`.env` in the repo root is loaded automatically (mode 600, gitignored). Useful
+variables: `MERGEVET_BASE_URL`, `MERGEVET_API_KEY`, `MERGEVET_TENANT`,
+`FIRECRAWL_API_KEY`, `KEENABLE_API_KEY` / `KEENABLE_API_URL`, `E2B_API_KEY`,
+`HACKERONE_API_USERNAME` / `HACKERONE_API_TOKEN`, `BUGCROWD_API_TOKEN`,
+`MVBOUNTY_WEBHOOK_URL`.
+
+### Bug bounty workflow (P0–P2)
+
+```bash
+# Scope + import + audit
+mvbounty import https://github.com/owner/repo --ref main --out imports/target.json
+mvbounty scope acme https://api.acme.test/v1/users
+mvbounty audit https://github.com/owner/repo --repo owner/repo   # or a local dir
+mvbounty prove <audit-job-id> <finding-id>
+
+# Reports (CVSS 3.1 auto-score, platform templates) + submission
+mvbounty cvss "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+mvbounty report init idor-invoice --program acme
+mvbounty report render reports/idor-invoice.json --platform hackerone --out reports/idor-invoice.md
+mvbounty submit reports/idor-invoice.json --platform hackerone --dry-run
+mvbounty submit reports/idor-invoice.md --platform hackerone --team-handle acme
+
+# Tracker
+mvbounty ledger add --program acme --title "IDOR invoice" --severity High --status submitted
+mvbounty ledger summary --by-program
+mvbounty ledger export --format csv --out exports/ledger.csv
+
+# Live replay with egress allowlist (curl / HAR)
+mvbounty replay capture.har --program acme --out evidence/replay.md
+
+# Recon
+mvbounty recon subs acme.test
+mvbounty recon crawl https://app.acme.test --program acme --out recon/acme.json
+mvbounty recon crawl https://app.acme.test --provider firecrawl     # JS-heavy sites
+mvbounty recon js bundle.js
+mvbounty recon openapi openapi.json
+mvbounty recon search "site:acme.test api docs" --provider keenable
+
+# Duplicate check, IDOR, race, monitor
+mvbounty dedupe reports/idor-invoice.json --corpus disclosures --online
+mvbounty idor idor-config.json
+mvbounty race race-config.json
+mvbounty monitor snapshots/acme.json recon/acme.json
+
+# Browser (CDP, system Chrome) + providers status
+mvbounty browser https://app.acme.test --screenshot shot.png
+mvbounty providers
+```
+
+Cloud providers (optional, all zero-dep HTTP adapters in `src/providers/`):
+Firecrawl (scrape/map/crawl/search), Keenable (search + live monitors), E2B
+(sandbox PoC execution with egress allowlist). Adapters read credentials from
+env at call time; missing keys simply disable the provider.
+
+Local state is gitignored: `programs/`, `reports/`, `imports/`, `recon/`,
+`snapshots/`, `evidence/`, `ledger.json`, `runbooks/`.
+
+## Data layout (gitignored)
+
+```
+data/
+  bug-bank/*.json                 13,223 curated bug patterns (from veriforgeai/veriforge)
+  bug-bank-entry.schema.json
+  sec-bank/data/patterns.jsonl    22,440 curated security patterns (from veriforgeai/sec-bank)
+  sec-bank/data/index.json        upstream embedding index (from VPS; optional)
+  .cache/bug-bank-vectors.json    local sparse embedding cache (auto-built)
+```
+
+`data/` is gitignored because `mvbounty/app` is public while `veriforgeai/sec-bank`
+is private. Local state (`programs/*.json`, `reports/*`, `ledger.json`) is also
+gitignored until a report is ready to publish.
+
+## Development
+
+```bash
+npm test          # node --test (bank tests skip when data/ is missing)
+```
+
+## Layout
+
+```
+src/embed.js        deterministic hashing embedding + sparse cosine
+src/banks.js        load Bug/Security banks + packs, unified index, hybrid search
+src/client.js       MergeVet REST client (fetch, no deps)
+src/programs.js     program scope store
+src/report.js       report templates + draft helpers (CVSS auto-score, platforms)
+src/ledger.js       submission ledger, per-program summary, CSV/Markdown export
+src/bundle.js       pack a directory into an audit files[] bundle
+src/repo-import.js  GitHub/local repo import (parse URLs, shallow clone)
+src/cvss.js         CVSS 3.1 base score + severity
+src/scope.js        scope matching + egress allowlist (wildcards, CIDR)
+src/http-replay.js  curl/HAR parsing + scope-checked replay + evidence
+src/recon.js        crt.sh subdomains, crawler, JS endpoints, OpenAPI/YAML
+src/dedupe.js       local corpus similarity + Hacktivity best-effort + OSV wrapper
+src/idor.js         two-account IDOR/BOLA comparison
+src/race.js         concurrency race tester
+src/monitor.js      asset snapshots + diff
+src/submit.js       HackerOne / Bugcrowd / webhook submission API (dry-run)
+src/browser.js      headless Chrome via CDP (zero-dep)
+src/packs.js        loader for extra pattern packs (Java/C#/Ruby)
+src/providers/      optional Firecrawl, Keenable, E2B adapters
+src/runtime.js      program argument resolver
+src/cli.js          CLI entry point
+packs/              curated Java/.NET/Ruby pattern pack (jsonl)
+```

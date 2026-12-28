@@ -1,0 +1,1059 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { REPO_ROOT, getEntry, listCategories, loadBanks, searchBanks } from './banks.js';
+import { MergeVetClient } from './client.js';
+import { collectFiles } from './bundle.js';
+import { addProgram, getProgram, listPrograms, slugify } from './programs.js';
+import { addSubmission, exportSubmissions, listSubmissions, summarizeByProgram, summarizeLedger, updateSubmission } from './ledger.js';
+import { DEFAULT_TEMPLATE, renderPlatformReport, renderReportFromDraft, skeletonDraft, validateDraft } from './report.js';
+import { scoreVector } from './cvss.js';
+import { importRepo } from './repo-import.js';
+import { loadProgramArg } from './runtime.js';
+import { formatEvidence, loadRequests, redactEvidenceHeaders, replayRequest, saveEvidence } from './http-replay.js';
+import { matchScope } from './scope.js';
+import { crawlSite, enumerateSubdomains, extractEndpointsFromJs, parseOpenApi } from './recon.js';
+import { checkOnline, findDuplicates, loadCorpus } from './dedupe.js';
+import { runIdorCheck } from './idor.js';
+import { runRace } from './race.js';
+import { monitorReport, updateMonitor } from './monitor.js';
+import { PLATFORMS, submitReport } from './submit.js';
+import { isChromeAvailable, visitPage } from './browser.js';
+import { createProviders, providerStatus } from './providers/index.js';
+import { createLlmClient, isLlmConfigured, resolveLlmConfig } from './llm.js';
+
+const ENV_FILE = path.join(REPO_ROOT, '.env');
+try {
+  if (typeof process.loadEnvFile === 'function' && fs.existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
+} catch {
+  // A malformed .env must not break the CLI; real env vars still work.
+}
+
+const OPTIONS = {
+  bank: { type: 'string' },
+  lang: { type: 'string' },
+  language: { type: 'string' },
+  category: { type: 'string' },
+  top: { type: 'string' },
+  'min-score': { type: 'string' },
+  categories: { type: 'boolean', default: false },
+  json: { type: 'boolean', default: false },
+  // programs
+  name: { type: 'string' },
+  platform: { type: 'string' },
+  url: { type: 'string' },
+  'scope-in': { type: 'string' },
+  'scope-out': { type: 'string' },
+  rules: { type: 'string' },
+  notes: { type: 'string' },
+  force: { type: 'boolean', default: false },
+  // reports
+  out: { type: 'string' },
+  template: { type: 'string' },
+  program: { type: 'string' },
+  // recon / import / replay
+  depth: { type: 'string' },
+  'max-pages': { type: 'string' },
+  provider: { type: 'string' },
+  ref: { type: 'string' },
+  dest: { type: 'string' },
+  token: { type: 'string' },
+  'keep-clone': { type: 'boolean', default: false },
+  'max-body': { type: 'string' },
+  // dedupe / monitor
+  corpus: { type: 'string' },
+  online: { type: 'boolean', default: false },
+  threshold: { type: 'string' },
+  input: { type: 'string' },
+  // ledger
+  title: { type: 'string' },
+  asset: { type: 'string' },
+  severity: { type: 'string' },
+  status: { type: 'string' },
+  bounty: { type: 'string' },
+  report: { type: 'string' },
+  format: { type: 'string' },
+  'by-program': { type: 'boolean', default: false },
+  // submit / browser
+  'team-handle': { type: 'string' },
+  username: { type: 'string' },
+  'webhook-url': { type: 'string' },
+  'dry-run': { type: 'boolean', default: false },
+  screenshot: { type: 'string' },
+  system: { type: 'string' },
+  'max-tokens': { type: 'string' },
+  temperature: { type: 'string' },
+  description: { type: 'string' },
+  'review-id': { type: 'string' },
+  contact: { type: 'string' },
+  get: { type: 'string' },
+  // api / pr / audit
+  'no-wait': { type: 'boolean', default: false },
+  timeout: { type: 'string' },
+  interval: { type: 'string' },
+  repo: { type: 'string' },
+  ecosystem: { type: 'string' },
+  'max-files': { type: 'string' },
+  exclude: { type: 'string' },
+  baseUrl: { type: 'string' },
+  'base-url': { type: 'string' },
+  'api-key': { type: 'string' },
+  help: { type: 'boolean', short: 'h', default: false },
+};
+
+const HELP = `mvbounty — MergeVet bug bounty workbench
+
+Banks
+  mvbounty search <query...> [--bank bug|security|pack] [--lang go] [--category xss]
+                             [--top 10] [--min-score 0.3] [--json]
+  mvbounty show <pattern-id> [--json]
+  mvbounty stats [--categories] [--json]
+  mvbounty cvss <CVSS:3.1/AV:N/...> [--json]
+
+Programs (programs/<slug>.json)
+  mvbounty program add <slug> [--name ..] [--platform ..] [--url ..]
+                             [--scope-in a.com,b.com] [--scope-out ..] [--force]
+  mvbounty program list [--json]
+  mvbounty program show <slug>
+
+Reports (templates/report*.md)
+  mvbounty report init <slug> [--program <slug>] [--out reports/<slug>.json]
+  mvbounty report render <draft.json> [--platform markdown|hackerone|bugcrowd]
+                             [--out reports/<slug>.md] [--template file]
+
+Ledger (ledger.json)
+  mvbounty ledger add --program <slug> --title ".." [--asset ..] [--severity High]
+                      [--status submitted] [--bounty 0] [--report path] [--notes ..]
+  mvbounty ledger list [--status ..] [--program ..] [--json]
+  mvbounty ledger set <id> [--status paid] [--bounty 500] [--notes ..]
+  mvbounty ledger summary [--by-program] [--json]
+  mvbounty ledger export [--format csv|markdown] [--out file] [--status ..] [--program ..]
+
+Import & live validation
+  mvbounty import <github-url|dir> [--ref main] [--dest dir] [--out bundle.json] [--json]
+  mvbounty scope <program> <url> [--json]
+  mvbounty replay <file.har|curl.sh|request.json> [--program <slug>] [--out evidence.md] [--json]
+  mvbounty recon subs <domain> [--json]
+  mvbounty recon crawl <url> [--program <slug>] [--depth 2] [--max-pages 50]
+                          [--provider static|firecrawl] [--out file] [--json]
+  mvbounty recon js <file|url> [--json]
+  mvbounty recon openapi <file> [--json]
+  mvbounty recon search <query> [--provider keenable|firecrawl] [--top 10] [--json]
+  mvbounty dedupe <draft.json|query...> [--corpus dir] [--top 5] [--threshold 0.3]
+                      [--online] [--json]
+  mvbounty idor <config.json> [--json]
+  mvbounty race <config.json> [--json]
+  mvbounty monitor <snapshot.json> <assets.json> [--json]
+  mvbounty submit <report.md|draft.json> --platform hackerone|bugcrowd|webhook
+                  [--program slug] [--team-handle ..] [--username ..] [--token ..]
+                  [--webhook-url ..] [--dry-run] [--json]
+  mvbounty browser <url> [--screenshot shot.png] [--json]
+  mvbounty providers [--json]
+  mvbounty ai <prompt...> [--system ".."] [--max-tokens 2048] [--temperature 0.2] [--json]
+
+MergeVet API (MERGEVET_BASE_URL, MERGEVET_API_KEY)
+  mvbounty api health|banks [--json]
+  mvbounty pr <github-pr-url | diff-file> [--no-wait] [--timeout ms] [--json]
+  mvbounty audit <dir|github-url> [--repo name] [--ecosystem auto] [--ref ..] [--exclude data,runbooks] [--json]
+  mvbounty prove <audit-job-id> <finding-id> [--json]
+  mvbounty bug-report --title ".." --description ".." [--category missed-bug|false-positive|product-bug|other]
+                       [--repo owner/repo] [--url ..] [--review-id ..] [--contact ..] [--json]
+  mvbounty bug-report --get <bug-report-id>
+  mvbounty missed --title ".." --description ".." [--repo owner/repo] [--url ..] [--json]
+
+Data lives in data/ (gitignored); refresh with: npm run fetch-data
+.env is loaded automatically when present.
+`;
+
+function fail(message) {
+  const err = new Error(message);
+  err.userFacing = true;
+  throw err;
+}
+
+function parseNumber(value, fallback, name) {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) fail(`${name} must be a number, got: ${value}`);
+  return n;
+}
+
+function isTerminal(status) {
+  return !['queued', 'running', 'pending', 'preparing'].includes(String(status ?? '').toLowerCase());
+}
+
+function readJsonFile(file) {
+  if (!file) fail('file path is required');
+  if (!fs.existsSync(file)) fail(`file not found: ${file}`);
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    fail(`invalid JSON in ${file}: ${err.message}`);
+  }
+}
+
+function printSearchResults(results) {
+  if (results.length === 0) {
+    console.log('No matches.');
+    return;
+  }
+  results.forEach((hit, index) => {
+    const e = hit.entry;
+    const lang = e.language && e.language !== 'Unknown' ? ` · ${e.language}` : '';
+    console.log(`${index + 1}. ${e.id}  [${e.bank}/${e.category}${lang}]  score=${hit.score.toFixed(3)}`);
+    console.log(`   root cause : ${e.rootCause}`);
+    console.log(`   trigger    : ${e.trigger}`);
+    console.log(`   guard      : ${e.guardMissing}`);
+    if (e.fixExample) console.log(`   fix        : ${e.fixExample}`);
+    if (e.trap) console.log(`   trap       : ${e.trap}`);
+    console.log('');
+  });
+}
+
+function printEntry(entry) {
+  console.log(`id        : ${entry.id}`);
+  console.log(`bank      : ${entry.bank} (${entry.source})`);
+  console.log(`category  : ${entry.category}`);
+  console.log(`language  : ${entry.language}`);
+  if (entry.class) console.log(`class     : ${entry.class}`);
+  console.log(`root cause: ${entry.rootCause}`);
+  console.log(`trigger   : ${entry.trigger}`);
+  console.log(`guard     : ${entry.guardMissing}`);
+  console.log(`fix       : ${entry.fixExample}`);
+  if (entry.example) console.log(`example   : ${entry.example}`);
+  console.log(`trap      : ${entry.trap}`);
+  if (entry.provenance) console.log(`provenance: ${JSON.stringify(entry.provenance)}`);
+}
+
+function cmdSearch(positionals, values) {
+  const query = positionals.slice(1).join(' ').trim();
+  if (!query) fail('usage: mvbounty search <query...> [--bank .] [--lang .] [--category .] [--top 10]');
+  const banks = loadBanks();
+  if (banks.entries.length === 0) fail('bank data not found in data/. Run: npm run fetch-data');
+  const results = searchBanks(banks, query, {
+    bank: values.bank ?? 'all',
+    language: values.lang ?? values.language,
+    category: values.category,
+    top: parseNumber(values.top, 10, '--top'),
+    minScore: parseNumber(values['min-score'], 0.3, '--min-score'),
+  });
+  if (values.json) {
+    console.log(JSON.stringify(results.map((r) => ({ score: r.score, cosine: r.cosine, coverage: r.coverage, ...r.entry })), null, 2));
+  } else {
+    printSearchResults(results);
+  }
+}
+
+function cmdShow(positionals, values) {
+  const id = positionals[1];
+  if (!id) fail('usage: mvbounty show <pattern-id>');
+  const banks = loadBanks();
+  const entry = getEntry(banks, id);
+  if (!entry) fail(`pattern not found: ${id}`);
+  if (values.json) console.log(JSON.stringify(entry, null, 2));
+  else printEntry(entry);
+}
+
+function cmdStats(values) {
+  const banks = loadBanks();
+  if (banks.entries.length === 0) fail('bank data not found in data/. Run: npm run fetch-data');
+  const categories = listCategories(banks);
+  if (values.json) {
+    console.log(JSON.stringify({ ...banks.stats, categories }, null, 2));
+    return;
+  }
+  console.log(`total patterns: ${banks.stats.total}`);
+  console.log(`  bug bank     : ${banks.stats.banks.bug ?? 0}`);
+  console.log(`  security bank: ${banks.stats.banks.security ?? 0}`);
+  console.log(`  packs        : ${banks.stats.banks.pack ?? 0}`);
+  console.log('by language:');
+  for (const [language, count] of Object.entries(banks.stats.byLanguage).sort((a, b) => b[1] - a[1])) {
+    console.log(`  ${language.padEnd(12)} ${count}`);
+  }
+  console.log('top categories:');
+  const shown = values.categories ? categories : categories.slice(0, 12);
+  for (const { category, count } of shown) {
+    console.log(`  ${category.padEnd(20)} ${count}`);
+  }
+  if (!values.categories && categories.length > shown.length) {
+    console.log(`  ... ${categories.length - shown.length} more (use --categories)`);
+  }
+}
+
+function cmdCvss(positionals, values) {
+  const vector = positionals.slice(1).join(' ').trim();
+  if (!vector) fail('usage: mvbounty cvss <CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H>');
+  const result = scoreVector(vector);
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else console.log(`${result.baseScore} ${result.severity}  (${result.vector})`);
+}
+
+function cmdProgram(positionals, values) {
+  const sub = positionals[1];
+  if (sub === 'add') {
+    const slug = positionals[2];
+    if (!slug) fail('usage: mvbounty program add <slug> [--name ..] [--platform ..] [--url ..] [--scope-in ..] [--scope-out ..]');
+    const program = addProgram(slug, {
+      name: values.name,
+      platform: values.platform,
+      url: values.url,
+      scope_in: values['scope-in'],
+      scope_out: values['scope-out'],
+      rules: values.rules,
+      notes: values.notes,
+    }, { force: values.force });
+    console.log(`saved program: ${program.slug} (${program.scope.in.length} in-scope, ${program.scope.out.length} out-of-scope)`);
+  } else if (sub === 'list') {
+    const programs = listPrograms();
+    if (values.json) {
+      console.log(JSON.stringify(programs, null, 2));
+      return;
+    }
+    if (programs.length === 0) {
+      console.log('No programs yet. Add one: mvbounty program add <slug> --name ".." --url ..');
+      return;
+    }
+    for (const p of programs) {
+      console.log(`${p.slug.padEnd(24)} ${(p.platform || '-').padEnd(12)} in=${p.scope.in.length} out=${p.scope.out.length}  ${p.name}`);
+    }
+  } else if (sub === 'show') {
+    const slug = positionals[2];
+    if (!slug) fail('usage: mvbounty program show <slug>');
+    const program = getProgram(slug);
+    if (!program) fail(`program not found: ${slug}`);
+    console.log(JSON.stringify(program, null, 2));
+  } else {
+    fail('usage: mvbounty program add|list|show ...');
+  }
+}
+
+function cmdReport(positionals, values) {
+  const sub = positionals[1];
+  if (sub === 'init') {
+    const rawSlug = positionals[2];
+    if (!rawSlug) fail('usage: mvbounty report init <slug> [--program <slug>] [--out reports/<slug>.json]');
+    const slug = slugify(rawSlug) || 'report-slug';
+    const out = values.out ?? path.join(REPO_ROOT, 'reports', `${slug}.json`);
+    if (fs.existsSync(out) && !values.force) fail(`draft already exists: ${out} (use --force to overwrite)`);
+    const draft = skeletonDraft({ slug, program: values.program ?? '' });
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, `${JSON.stringify(draft, null, 2)}\n`);
+    console.log(`created: ${out}`);
+  } else if (sub === 'render') {
+    const draftFile = positionals[2];
+    if (!draftFile) fail('usage: mvbounty report render <draft.json> [--platform markdown|hackerone|bugcrowd] [--out report.md] [--template file]');
+    const draft = readJsonFile(draftFile);
+    const warnings = validateDraft(draft);
+    for (const warning of warnings) console.error(`warning: ${warning}`);
+    const platform = values.platform ?? 'markdown';
+    const markdown = values.template
+      ? renderReportFromDraft(draft, { templatePath: values.template })
+      : renderPlatformReport(draft, platform);
+    if (values.out) {
+      fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+      fs.writeFileSync(values.out, markdown);
+      console.log(`rendered: ${values.out}`);
+    } else {
+      process.stdout.write(markdown);
+    }
+  } else {
+    fail('usage: mvbounty report init|render ...');
+  }
+}
+
+function cmdLedger(positionals, values) {
+  const sub = positionals[1];
+  if (sub === 'add') {
+    const entry = addSubmission({
+      program: values.program,
+      title: values.title,
+      asset: values.asset,
+      severity: values.severity,
+      status: values.status,
+      bounty: values.bounty,
+      report: values.report,
+      notes: values.notes,
+    });
+    console.log(`added ${entry.id} (${entry.program} · ${entry.status})`);
+  } else if (sub === 'list') {
+    const rows = listSubmissions({ status: values.status, program: values.program });
+    if (values.json) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    if (rows.length === 0) {
+      console.log('No submissions.');
+      return;
+    }
+    for (const s of rows) {
+      console.log(`${s.id}  ${(s.status || '').padEnd(10)} ${(s.severity || '-').padEnd(8)} $${String(s.bounty_usd ?? 0).padEnd(6)} ${s.program.padEnd(16)} ${s.title}`);
+    }
+  } else if (sub === 'set') {
+    const id = positionals[2];
+    if (!id) fail('usage: mvbounty ledger set <id> [--status ..] [--bounty ..] [--notes ..]');
+    const patch = {};
+    for (const key of ['status', 'bounty', 'notes', 'report', 'severity', 'asset']) {
+      if (values[key] !== undefined) patch[key] = values[key];
+    }
+    const entry = updateSubmission(id, patch);
+    console.log(`updated ${entry.id} (${entry.status}, $${entry.bounty_usd})`);
+  } else if (sub === 'summary') {
+    const summary = values['by-program'] ? summarizeByProgram() : summarizeLedger();
+    console.log(JSON.stringify(summary, null, 2));
+  } else if (sub === 'export') {
+    const text = exportSubmissions({ format: values.format ?? 'csv', status: values.status, program: values.program });
+    if (values.out) {
+      fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+      fs.writeFileSync(values.out, text);
+      console.log(`exported: ${values.out}`);
+    } else {
+      process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+    }
+  } else {
+    fail('usage: mvbounty ledger add|list|set|summary|export ...');
+  }
+}
+
+function cmdImport(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty import <github-url|dir> [--ref main] [--dest dir] [--out bundle.json]');
+  const result = importRepo(target, {
+    ref: values.ref,
+    dest: values.dest,
+    token: values.token ?? process.env.GITHUB_TOKEN,
+    keepClone: values['keep-clone'],
+    maxFiles: parseNumber(values['max-files'], 500, '--max-files'),
+  });
+  if (values.out) {
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, JSON.stringify({ repository: result.repository, ref: result.refUsed, commitSha: result.commitSha, files: result.files }, null, 2));
+  }
+  if (values.json) {
+    console.log(JSON.stringify({ repository: result.repository, ref: result.refUsed, commitSha: result.commitSha, dir: result.dir, total: result.total, truncated: result.truncated, skipped: result.skipped }, null, 2));
+  } else {
+    console.log(`repository: ${result.repository}${result.refUsed ? `@${result.refUsed}` : ''}${result.commitSha ? ` (${result.commitSha.slice(0, 12)})` : ''}`);
+    console.log(`files: ${result.total}${result.truncated ? ' (truncated at max files)' : ''}, skipped: ${result.skipped}`);
+    if (values.out) console.log(`bundle: ${values.out}`);
+  }
+}
+
+function cmdScope(positionals, values) {
+  const programArg = positionals[1];
+  const url = positionals[2];
+  if (!programArg || !url) fail('usage: mvbounty scope <program-slug|program.json> <url>');
+  const program = loadProgramArg(programArg);
+  const match = matchScope(program, url);
+  if (values.json) console.log(JSON.stringify(match, null, 2));
+  else {
+    console.log(`${match.inScope ? 'IN SCOPE' : 'OUT OF SCOPE'}  host=${match.host}  reason=${match.reason}`);
+    if (match.matchedIn) console.log(`matched in : ${match.matchedIn}`);
+    if (match.matchedOut) console.log(`matched out: ${match.matchedOut}`);
+  }
+  if (!match.inScope) process.exitCode = 1;
+}
+
+function formatReplayError(result) {
+  const req = result.request ?? {};
+  const lines = ['# HTTP Evidence', '', '## Request', '', '```http'];
+  lines.push(`${req.method ?? 'GET'} ${req.url ?? ''} HTTP/1.1`);
+  for (const [key, value] of Object.entries(redactEvidenceHeaders(req.headers ?? {}))) {
+    lines.push(`${key}: ${value}`);
+  }
+  lines.push('');
+  lines.push(req.body === undefined || req.body === null ? '' : String(req.body));
+  lines.push('```', '', '## Error', '', String(result.error ?? 'request failed'));
+  return `${lines.join('\n')}\n`;
+}
+
+async function cmdReplay(positionals, values) {
+  const file = positionals[1];
+  if (!file) fail('usage: mvbounty replay <file.har|curl.sh|request.json> [--program <slug>] [--out evidence.md]');
+  const program = values.program ? loadProgramArg(values.program) : null;
+  const requests = loadRequests(file);
+  if (requests.length === 0) fail(`no requests found in ${file}`);
+  const timeoutMs = parseNumber(values.timeout, 15000, '--timeout');
+  const maxBodyBytes = parseNumber(values['max-body'], 100000, '--max-body');
+  const results = [];
+  let failed = 0;
+  for (const request of requests) {
+    try {
+      const result = await replayRequest(request, { program, timeoutMs, maxBodyBytes });
+      results.push(result);
+      if (!values.json) console.log(`${result.request.method} ${result.finalUrl} -> ${result.response.status} (${result.response.bodyBytes} bytes, ${result.durationMs}ms)`);
+    } catch (err) {
+      failed += 1;
+      const message = err?.message ?? String(err);
+      // Keep completed results: record the failure and continue with remaining requests.
+      results.push({ error: message, request });
+      if (!values.json) console.log(`${request.method ?? 'GET'} ${request.url ?? ''} -> ERROR ${message}`);
+    }
+  }
+  if (values.out) {
+    const markdown = results.map((r) => (r.error ? formatReplayError(r) : formatEvidence(r))).join('\n---\n\n');
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, markdown);
+    if (!values.json) console.log(`evidence: ${values.out}`);
+  }
+  if (values.json) console.log(JSON.stringify(results, null, 2));
+  if (failed > 0) process.exitCode = 1;
+}
+
+// Restrict a Firecrawl crawl result to the program's in-scope hosts and derive
+// endpoints from the surviving page/link URLs.
+function scopeFirecrawlCrawl(result, program) {
+  const inScope = (url) => {
+    try {
+      return matchScope(program, url).inScope;
+    } catch {
+      return false;
+    }
+  };
+  const recordEndpoint = (url, endpoints) => {
+    try {
+      const u = new URL(url);
+      endpoints.add(`${u.pathname}${u.search}`);
+    } catch {
+      // Ignore malformed URLs.
+    }
+  };
+  const links = new Set();
+  const endpoints = new Set();
+  const pages = [];
+  for (const page of result?.pages ?? []) {
+    const pageUrl = page?.url;
+    if (pageUrl) {
+      if (!inScope(pageUrl)) continue;
+      recordEndpoint(pageUrl, endpoints);
+    }
+    const pageLinks = (Array.isArray(page?.links) ? page.links : []).filter((link) => inScope(link));
+    for (const link of pageLinks) {
+      links.add(link);
+      recordEndpoint(link, endpoints);
+    }
+    pages.push({ ...page, links: pageLinks });
+  }
+  return {
+    ...result,
+    pages,
+    links: [...links].sort((a, b) => a.localeCompare(b)),
+    endpoints: [...endpoints].sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+function loadProviders(values) {
+  return createProviders({ env: process.env });
+}
+
+async function cmdRecon(positionals, values) {
+  const sub = positionals[1];
+  const target = positionals[2];
+  if (sub === 'subs') {
+    if (!target) fail('usage: mvbounty recon subs <domain> [--json]');
+    const result = await enumerateSubdomains(target);
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else console.log(result.subdomains.join('\n') || '(no subdomains found)');
+    return;
+  }
+  if (sub === 'crawl') {
+    if (!target) fail('usage: mvbounty recon crawl <url> [--program <slug>] [--depth 2] [--max-pages 50] [--provider static|firecrawl]');
+    const maxPages = parseNumber(values['max-pages'], 50, '--max-pages');
+    const maxDepth = parseNumber(values.depth, 2, '--depth');
+    const provider = values.provider ?? 'static';
+    const program = values.program ? loadProgramArg(values.program) : undefined;
+    let result;
+    if (provider === 'firecrawl') {
+      const providers = loadProviders(values);
+      if (!providers.firecrawl) fail('Firecrawl is not configured (FIRECRAWL_API_KEY)');
+      if (program) {
+        const startMatch = matchScope(program, target);
+        if (!startMatch.inScope) fail(`start URL is out of scope: ${startMatch.host} (${startMatch.reason})`);
+      }
+      result = await providers.firecrawl.crawl(target, { limit: maxPages, maxDepth });
+      if (program) result = scopeFirecrawlCrawl(result, program);
+    } else {
+      result = await crawlSite(target, { maxPages, maxDepth, program });
+    }
+    if (values.out) {
+      fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+      fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
+    }
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else if (provider === 'firecrawl') {
+      console.log(`pages: ${result.pages?.length ?? 0}`);
+      for (const page of result.pages ?? []) console.log(`  ${page.url ?? page.finalUrl ?? ''}`);
+      if (program) {
+        console.log(`endpoints: ${result.endpoints?.length ?? 0}`);
+        for (const ep of (result.endpoints ?? []).slice(0, 50)) console.log(`  ${ep}`);
+      }
+    } else {
+      console.log(`pages: ${result.pages.length}, scripts: ${result.scripts.length}, forms: ${result.forms.length}, endpoints: ${result.endpoints.length}`);
+      for (const ep of result.endpoints.slice(0, 50)) console.log(`  ${ep}`);
+    }
+    return;
+  }
+  if (sub === 'js') {
+    if (!target) fail('usage: mvbounty recon js <file|url> [--json]');
+    let text;
+    if (/^https?:\/\//i.test(target)) {
+      const res = await fetch(target);
+      if (!res.ok) fail(`fetch failed: ${res.status} ${target}`);
+      text = await res.text();
+    } else {
+      if (!fs.existsSync(target)) fail(`file not found: ${target}`);
+      text = fs.readFileSync(target, 'utf8');
+    }
+    const result = extractEndpointsFromJs(text, { baseUrl: /^https?:\/\//i.test(target) ? target : undefined });
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      for (const p of result.paths) console.log(p);
+      for (const u of result.urls) console.log(u);
+    }
+    return;
+  }
+  if (sub === 'openapi') {
+    if (!target) fail('usage: mvbounty recon openapi <file> [--json]');
+    const result = parseOpenApi(readJsonFileOrText(target));
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`${result.title ?? 'OpenAPI'} ${result.version ?? ''} — ${result.operations.length} operations`);
+      for (const op of result.operations) console.log(`  ${op.method.padEnd(7)} ${op.path}${op.summary ? `  # ${op.summary}` : ''}`);
+    }
+    return;
+  }
+  if (sub === 'search') {
+    const query = positionals.slice(2).join(' ').trim();
+    if (!query) fail('usage: mvbounty recon search <query> [--provider keenable|firecrawl] [--top 10]');
+    const providers = loadProviders(values);
+    const limit = parseNumber(values.top, 10, '--top');
+    const provider = values.provider ?? (providers.keenable ? 'keenable' : 'firecrawl');
+    let result;
+    if (provider === 'keenable' && providers.keenable) result = await providers.keenable.search(query, { limit });
+    else if (provider === 'firecrawl' && providers.firecrawl) result = await providers.firecrawl.search(query, { limit });
+    else fail(`search provider not configured: ${provider}`);
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      for (const item of result.results ?? []) {
+        console.log(`${item.title ?? ''}\n  ${item.url ?? ''}\n  ${item.snippet ?? item.description ?? ''}\n`);
+      }
+    }
+    return;
+  }
+  fail('usage: mvbounty recon subs|crawl|js|openapi|search ...');
+}
+
+function readJsonFileOrText(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+async function cmdDedupe(positionals, values) {
+  const input = positionals[1];
+  if (!input) fail('usage: mvbounty dedupe <draft.json|query...> [--corpus dir] [--online] [--top 5] [--threshold 0.3]');
+  let query;
+  if (fs.existsSync(input) && !fs.statSync(input).isDirectory()) {
+    if (input.endsWith('.json')) query = readJsonFile(input);
+    else query = fs.readFileSync(input, 'utf8');
+  } else {
+    query = positionals.slice(1).join(' ');
+  }
+  let corpus = [];
+  if (values.corpus) {
+    corpus = loadCorpus(values.corpus);
+  } else {
+    for (const dir of ['reports', 'disclosures', 'corpus']) {
+      const full = path.join(REPO_ROOT, dir);
+      if (fs.existsSync(full)) corpus = corpus.concat(loadCorpus(full));
+    }
+  }
+  const matches = findDuplicates(query, corpus, {
+    top: parseNumber(values.top, 5, '--top'),
+    threshold: parseNumber(values.threshold, 0.3, '--threshold'),
+  });
+  const output = { matches: matches.map((m) => ({ score: m.score, id: m.entry.id, title: m.entry.title, program: m.entry.program ?? null, asset: m.entry.asset ?? null })) };
+  if (values.online) {
+    const text = typeof query === 'string' ? query : [query.title, query.summary, query.impact].filter(Boolean).join(' ');
+    output.online = await checkOnline({ query: text, limit: parseNumber(values.top, 5, '--top') });
+  }
+  if (values.json) console.log(JSON.stringify(output, null, 2));
+  else {
+    if (matches.length === 0) console.log('No duplicate candidates in local corpus.');
+    for (const m of matches) console.log(`${m.score.toFixed(3)}  ${m.entry.id}  ${m.entry.title}`);
+    if (output.online) {
+      if (output.online.ok) {
+        console.log(`online matches: ${output.online.matches.length}`);
+        for (const m of output.online.matches) console.log(`  ${m.title ?? ''} ${m.url ?? ''}`);
+      } else {
+        console.log(`online check unavailable: ${output.online.error ?? 'unknown error'}`);
+      }
+    }
+  }
+}
+
+async function cmdIdor(positionals, values) {
+  const file = positionals[1];
+  if (!file) fail('usage: mvbounty idor <config.json>');
+  const config = readJsonFile(file);
+  const result = await runIdorCheck(config);
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`verdict: ${result.verdict} (${result.confidence})`);
+    console.log(`A: ${result.a.status}  B: ${result.b.status}  similarity: ${result.bodySimilarity}`);
+    for (const reason of result.reasons) console.log(`  - ${reason}`);
+  }
+}
+
+async function cmdRace(positionals, values) {
+  const file = positionals[1];
+  if (!file) fail('usage: mvbounty race <config.json>');
+  const config = readJsonFile(file);
+  const result = await runRace(config);
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`verdict: ${result.summary.verdict}  successes=${result.summary.successCount}/${result.count}  distinctBodies=${result.summary.distinctBodies}`);
+    for (const reason of result.summary.reasons) console.log(`  - ${reason}`);
+  }
+}
+
+function cmdMonitor(positionals, values) {
+  const snapshotFile = positionals[1];
+  const assetsFile = values.input ?? positionals[2];
+  if (!snapshotFile || !assetsFile) fail('usage: mvbounty monitor <snapshot.json> <assets.json>');
+  const next = readJsonFile(assetsFile);
+  const diff = updateMonitor(snapshotFile, next);
+  if (values.json) console.log(JSON.stringify(diff, null, 2));
+  else console.log(monitorReport(diff));
+}
+
+function firstHeading(markdown) {
+  const match = markdown.match(/^#\s+(.+)$/m);
+  return match ? match[1].trim() : '';
+}
+
+function resolveSubmitCredentials(platform, values) {
+  if (platform === 'hackerone') {
+    return {
+      username: values.username ?? process.env.HACKERONE_API_USERNAME,
+      token: values.token ?? process.env.HACKERONE_API_TOKEN,
+      teamHandle: values['team-handle'] ?? process.env.HACKERONE_TEAM_HANDLE,
+    };
+  }
+  if (platform === 'bugcrowd') {
+    return { token: values.token ?? process.env.BUGCROWD_API_TOKEN };
+  }
+  if (platform === 'webhook') {
+    return {
+      webhookUrl: values['webhook-url'] ?? process.env.MVBOUNTY_WEBHOOK_URL,
+      token: values.token ?? process.env.MVBOUNTY_WEBHOOK_TOKEN,
+    };
+  }
+  return {};
+}
+
+async function cmdSubmit(positionals, values) {
+  const file = positionals[1];
+  const platform = values.platform;
+  if (!file || !platform) fail('usage: mvbounty submit <report.md|draft.json> --platform hackerone|bugcrowd|webhook');
+  if (!PLATFORMS.includes(platform)) fail(`unknown platform: ${platform} (expected ${PLATFORMS.join(', ')})`);
+  if (!fs.existsSync(file)) fail(`file not found: ${file}`);
+  const raw = fs.readFileSync(file, 'utf8');
+  let report;
+  if (file.endsWith('.json')) {
+    const draft = JSON.parse(raw);
+    const program = values.program ?? draft.program ?? '';
+    report = {
+      title: draft.title,
+      program,
+      asset: draft.asset,
+      severity: draft.severity,
+      cvss: draft.cvss,
+      cwe: draft.cwe,
+      summary: draft.summary,
+      steps: draft.steps,
+      impact: draft.impact,
+      remediation: draft.remediation,
+      references: draft.references,
+      body: renderPlatformReport({ ...draft, program }, platform === 'webhook' ? 'markdown' : platform),
+    };
+  } else {
+    report = {
+      title: values.title ?? firstHeading(raw) ?? path.basename(file),
+      program: values.program ?? '',
+      asset: values.asset ?? '',
+      severity: values.severity ?? 'Medium',
+      body: raw,
+    };
+  }
+  const result = await submitReport({
+    platform,
+    report,
+    credentials: resolveSubmitCredentials(platform, values),
+    dryRun: values['dry-run'],
+  });
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else if (result.dryRun) {
+    console.log(`dry-run ${platform}: ${result.request.method} ${result.request.url}`);
+    console.log(JSON.stringify(result.request.body, null, 2));
+  } else {
+    console.log(`submitted to ${platform}: HTTP ${result.status}${result.reportUrl ? `  ${result.reportUrl}` : ''}`);
+  }
+}
+
+async function cmdBrowser(positionals, values) {
+  const url = positionals[1];
+  if (!url) fail('usage: mvbounty browser <url> [--screenshot shot.png] [--json]');
+  if (!isChromeAvailable()) fail('Chrome/Chromium not found (set CHROME_PATH)');
+  const result = await visitPage(url, { screenshotPath: values.screenshot, timeoutMs: parseNumber(values.timeout, 20000, '--timeout') });
+  if (values.json) {
+    console.log(JSON.stringify({ ...result, screenshot: undefined, screenshotBytes: result.screenshot?.length ?? 0 }, null, 2));
+  } else {
+    console.log(`${result.finalUrl}  "${result.title ?? ''}"  requests=${result.networkRequests.length}  console=${result.consoleMessages.length}  screenshot=${result.screenshot?.length ?? 0}B`);
+    for (const m of result.consoleMessages) console.log(`  [${m.level}] ${m.text}`);
+  }
+}
+
+function cmdProviders(values) {
+  const status = providerStatus(process.env);
+  if (values.json) {
+    console.log(JSON.stringify({ ...status, llm: { configured: isLlmConfigured(process.env), envVar: 'LLM_API_KEY', model: resolveLlmConfig(process.env).model } }, null, 2));
+  } else {
+    for (const [name, info] of Object.entries(status)) {
+      console.log(`${name.padEnd(10)} ${info.configured ? 'configured' : 'not configured'} (${info.envVar})`);
+    }
+    const llm = resolveLlmConfig(process.env);
+    console.log(`${'llm'.padEnd(10)} ${isLlmConfigured(process.env) ? 'configured' : 'not configured'} (LLM_API_KEY, model=${llm.model})`);
+  }
+}
+
+async function cmdAi(positionals, values) {
+  const prompt = positionals.slice(1).join(' ').trim();
+  if (!prompt) fail('usage: mvbounty ai <prompt...> [--system ".."] [--max-tokens 2048] [--temperature 0.2]');
+  const client = createLlmClient();
+  const messages = [];
+  if (values.system) messages.push({ role: 'system', content: values.system });
+  messages.push({ role: 'user', content: prompt });
+  const result = await client.chat(messages, {
+    maxTokens: parseNumber(values['max-tokens'], 2048, '--max-tokens'),
+    temperature: parseNumber(values.temperature, 0.2, '--temperature'),
+  });
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else console.log(result.text);
+}
+
+function makeClient(values) {
+  return new MergeVetClient({
+    baseUrl: values['base-url'] ?? values.baseUrl,
+    apiKey: values['api-key'],
+  });
+}
+
+function printReview(result) {
+  const title = `${result.repository ?? 'unknown'}${result.pull_request ? `#${result.pull_request}` : ''}`;
+  console.log(`${title}  status=${result.status}  model=${result.model_status ?? '-'}  files=${result.files_reviewed ?? '-'}`);
+  if (result.truncation?.partial) {
+    console.log(`PARTIAL REVIEW: ${result.truncation.summary ?? 'input was truncated'}`);
+  }
+  const findings = result.findings ?? [];
+  console.log(`findings: ${findings.length}`);
+  findings.forEach((f, i) => {
+    const loc = f.file ? `  ${f.file}${f.line ? `:${f.line}` : ''}` : '';
+    console.log(`  ${i + 1}. [${f.severity ?? '?'}] ${f.title ?? ''}${loc}`);
+    if (f.evidence) console.log(`     ${f.evidence}`);
+  });
+}
+
+function printAudit(result) {
+  const summary = result.surface_map?.summary ?? {};
+  console.log(`${result.repository ?? 'unknown'}  status=${result.status}  files=${summary.files_scanned ?? result.surface_map?.files_scanned ?? '-'}  findings=${(result.findings ?? []).length}`);
+  if (result.truncation?.partial) console.log(`PARTIAL REVIEW: ${result.truncation.summary ?? 'input was truncated'}`);
+  (result.findings ?? []).forEach((f, i) => {
+    const loc = f.file ? `  ${f.file}${f.line ? `:${f.line}` : ''}` : '';
+    console.log(`  ${i + 1}. [${f.severity ?? '?'}] ${f.title ?? ''}${loc}  (risk=${f.risk_score ?? '-'})`);
+    if (f.evidence) console.log(`     ${f.evidence}`);
+  });
+}
+
+async function cmdApi(positionals, values) {
+  const sub = positionals[1];
+  const client = makeClient(values);
+  if (sub === 'health') {
+    console.log(JSON.stringify(await client.health(), null, 2));
+  } else if (sub === 'banks') {
+    console.log(JSON.stringify(await client.bankStats(), null, 2));
+  } else {
+    fail('usage: mvbounty api health|banks');
+  }
+}
+
+async function cmdPr(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty pr <github-pr-url | diff-file> [--no-wait]');
+  const client = makeClient(values);
+  let submitted;
+  if (/^https?:\/\//i.test(target)) {
+    submitted = await client.submitPullRequestReview(target);
+  } else {
+    if (!fs.existsSync(target)) fail(`diff file not found: ${target}`);
+    submitted = await client.submitDiffReview(fs.readFileSync(target, 'utf8'));
+  }
+  let result = submitted;
+  if (!values['no-wait'] && submitted?.job_id && !isTerminal(submitted.status)) {
+    const timeoutMs = parseNumber(values.timeout, 600000, '--timeout');
+    const intervalMs = parseNumber(values.interval, 3000, '--interval');
+    result = await client.waitForOpenReview(submitted.job_id, { timeoutMs, intervalMs });
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else if (values['no-wait'] && !isTerminal(result?.status)) console.log(`submitted job: ${result.job_id} (status=${result.status})`);
+  else printReview(result);
+}
+
+async function cmdAudit(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty audit <dir|github-url> [--repo name] [--ecosystem auto]');
+  const client = makeClient(values);
+  if (!client.apiKey) fail('MERGEVET_API_KEY is required for audits (or pass --api-key)');
+  let files;
+  let repository = values.repo;
+  const excludeDirs = String(values.exclude ?? '').split(',').map((d) => d.trim()).filter(Boolean);
+  if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+    const collected = collectFiles(target, { maxFiles: parseNumber(values['max-files'], 500, '--max-files'), excludeDirs });
+    files = collected.files;
+    repository = repository ?? path.basename(path.resolve(target));
+    console.error(`collected ${collected.total} files${collected.truncated ? ' (truncated at max files)' : ''}, skipped ${collected.skipped}`);
+  } else {
+    const source = /^[\w.-]+\/[\w.-]+$/.test(target) ? `https://github.com/${target}` : target;
+    const imported = importRepo(source, {
+      ref: values.ref,
+      token: values.token ?? process.env.GITHUB_TOKEN,
+      maxFiles: parseNumber(values['max-files'], 500, '--max-files'),
+      excludeDirs,
+    });
+    files = imported.files;
+    repository = repository ?? imported.repository;
+    console.error(`imported ${imported.repository}: ${imported.total} files${imported.truncated ? ' (truncated)' : ''}`);
+  }
+  if (!files || files.length === 0) fail(`no reviewable files in ${target}`);
+  const submitted = await client.submitAudit({
+    repository,
+    files,
+    ref: values.ref,
+    ecosystem: values.ecosystem,
+    wait: false,
+  });
+  let result = submitted;
+  if (!values['no-wait'] && submitted?.job_id && !isTerminal(submitted.status)) {
+    const timeoutMs = parseNumber(values.timeout, 900000, '--timeout');
+    const intervalMs = parseNumber(values.interval, 3000, '--interval');
+    result = await client.waitForAudit(submitted.job_id, { timeoutMs, intervalMs });
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else if (!isTerminal(result?.status)) console.log(`submitted audit job: ${result.job_id} (status=${result.status})`);
+  else printAudit(result);
+}
+
+async function cmdProve(positionals, values) {
+  const jobId = positionals[1];
+  const findingId = positionals[2];
+  if (!jobId || !findingId) fail('usage: mvbounty prove <audit-job-id> <finding-id>');
+  const client = makeClient(values);
+  if (!client.apiKey) fail('MERGEVET_API_KEY is required for prove (or pass --api-key)');
+  const result = await client.proveFinding(jobId, findingId);
+  console.log(JSON.stringify(result, null, 2));
+}
+
+async function cmdBugReport(positionals, values, { forceCategory } = {}) {
+  const client = makeClient(values);
+  if (values.get) {
+    console.log(JSON.stringify(await client.getBugReport(values.get), null, 2));
+    return;
+  }
+  const payload = {
+    title: values.title,
+    description: values.description ?? positionals.slice(1).join(' ').trim(),
+    category: forceCategory ?? values.category ?? 'other',
+    ...(values['review-id'] ? { review_id: values['review-id'] } : {}),
+    ...(values.repo ? { repo: values.repo } : {}),
+    ...(values.url ? { url: values.url } : {}),
+    ...(values.contact ? { contact: values.contact } : {}),
+  };
+  const report = await client.reportBug(payload);
+  if (values.json) console.log(JSON.stringify(report, null, 2));
+  else console.log(`reported ${report.id} (${report.category}) — ${report.title}`);
+}
+
+async function main(argv) {
+  const { positionals, values } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true });
+  if (values.help) {
+    process.stdout.write(HELP);
+    return;
+  }
+  const command = positionals[0];
+  switch (command) {
+    case undefined:
+      process.stdout.write(HELP);
+      return;
+    case 'search':
+      return cmdSearch(positionals, values);
+    case 'show':
+      return cmdShow(positionals, values);
+    case 'stats':
+      return cmdStats(values);
+    case 'cvss':
+      return cmdCvss(positionals, values);
+    case 'program':
+      return cmdProgram(positionals, values);
+    case 'report':
+      return cmdReport(positionals, values);
+    case 'ledger':
+      return cmdLedger(positionals, values);
+    case 'import':
+      return cmdImport(positionals, values);
+    case 'scope':
+      return cmdScope(positionals, values);
+    case 'replay':
+      return cmdReplay(positionals, values);
+    case 'recon':
+      return cmdRecon(positionals, values);
+    case 'dedupe':
+      return cmdDedupe(positionals, values);
+    case 'idor':
+      return cmdIdor(positionals, values);
+    case 'race':
+      return cmdRace(positionals, values);
+    case 'monitor':
+      return cmdMonitor(positionals, values);
+    case 'submit':
+      return cmdSubmit(positionals, values);
+    case 'browser':
+      return cmdBrowser(positionals, values);
+    case 'providers':
+      return cmdProviders(values);
+    case 'ai':
+      return cmdAi(positionals, values);
+    case 'api':
+      return cmdApi(positionals, values);
+    case 'pr':
+      return cmdPr(positionals, values);
+    case 'audit':
+      return cmdAudit(positionals, values);
+    case 'prove':
+      return cmdProve(positionals, values);
+    case 'bug-report':
+      return cmdBugReport(positionals, values);
+    case 'missed':
+      return cmdBugReport(positionals, values, { forceCategory: 'missed-bug' });
+    default:
+      fail(`unknown command: ${command}\n\n${HELP}`);
+  }
+}
+
+try {
+  await main(process.argv.slice(2));
+} catch (err) {
+  console.error(`error: ${err?.message ?? err}`);
+  process.exit(1);
+}

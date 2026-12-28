@@ -60,7 +60,12 @@ node src/cli.js report render reports/idor-invoice.json --out reports/idor-invoi
 ```
 
 The template covers Summary, Root cause, Steps to reproduce, Evidence, Impact,
-Remediation, References, plus CVSS/CWE/metadata fields.
+Remediation, References, plus CVSS/CWE/metadata fields. Submission-oriented
+templates omit internal fields (`Status`, `Bank patterns`). The HackerOne
+template keeps `## Impact` for rendered reports; `hackerOneReportBody` strips
+that section from `vulnerability_information` before POSTing because HackerOne
+appends its own `## Impact` from the separate `impact` attribute (avoids
+duplicate sections).
 
 ### Triage bridge (finding → draft → ledger)
 
@@ -169,7 +174,16 @@ mvbounty submit reports/idor-invoice.json --platform hackerone \
 # Browser (CDP, system Chrome) + providers status
 mvbounty browser https://app.acme.test --screenshot shot.png
 mvbounty providers
+
+# Local scanners (require semgrep / nuclei binaries; SEMGREP_BIN / NUCLEI_BIN override)
+mvbounty semgrep ./target-repo --config p/security-audit --max-findings 100 --out recon/semgrep.json
+mvbounty nuclei https://app.acme.test --program acme --templates http/technologies --severity high,critical --rate 5 --json
+mvbounty nuclei targets.txt --program acme --header "X-Bug-Bounty: <username>" --out recon/nuclei.json
 ```
+
+`mvbounty semgrep` normalizes Semgrep JSON (`ruleId`, `file`, `line`, severity, message, CWE, fingerprint, …).
+`mvbounty nuclei` runs Nuclei JSONL, filters hits to `--program` scope, and normalizes findings (`templateId`, `matchedAt`, severity, CVSS/CWE, …). Both save normalized JSON via `--out`; their finding fields are tool-specific
+(`ruleId`/`file`/`line` vs `templateId`/`matchedAt`), so map them before feeding `triage` directly.
 
 Cloud providers (optional, all zero-dep HTTP adapters in `src/providers/`):
 Firecrawl (scrape/map/crawl/search), Keenable (search + live monitors), E2B
@@ -226,7 +240,7 @@ src/poc.js          E2B PoC execution with program scope egress allowlist
 src/submit.js       HackerOne / Bugcrowd / webhook submission API (dry-run)
 src/browser.js      headless Chrome via CDP (zero-dep)
 src/packs.js        loader for extra pattern packs (Java/C#/Ruby)
-src/providers/      optional Firecrawl, Keenable, E2B adapters
+src/providers/      optional Firecrawl, Keenable, E2B, Semgrep, Nuclei adapters (HTTP + local-binary)
 src/runtime.js      program argument resolver
 src/cli.js          CLI entry point
 packs/              curated Java/.NET/Ruby pattern pack (jsonl)

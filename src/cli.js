@@ -21,6 +21,8 @@ import { monitorReport, updateMonitor } from './monitor.js';
 import { PLATFORMS, parseCredentialText, submitReport } from './submit.js';
 import { isChromeAvailable, visitPage } from './browser.js';
 import { createProviders, providerStatus } from './providers/index.js';
+import { isInstalled as semgrepInstalled, scanWithSemgrep } from './providers/semgrep.js';
+import { isInstalled as nucleiInstalled, scanWithNuclei } from './providers/nuclei.js';
 import { createLlmClient, isLlmConfigured, resolveLlmConfig } from './llm.js';
 import { formatScan, scanRepo } from './scan.js';
 import { draftFromFinding, findingsFromAudit, ledgerInputFromDraft, mergeTriage, selectFinding, triageFinding } from './triage.js';
@@ -105,6 +107,7 @@ const OPTIONS = {
   'by-program': { type: 'boolean', default: false },
   // submit / browser
   'team-handle': { type: 'string' },
+  'structured-scope-id': { type: 'string' },
   username: { type: 'string' },
   'webhook-url': { type: 'string' },
   'dry-run': { type: 'boolean', default: false },
@@ -124,6 +127,18 @@ const OPTIONS = {
   ecosystem: { type: 'string' },
   'max-files': { type: 'string' },
   exclude: { type: 'string' },
+  config: { type: 'string' },
+  templates: { type: 'string' },
+  tags: { type: 'string' },
+  'exclude-tags': { type: 'string' },
+  header: { type: 'string' },
+  rate: { type: 'string' },
+  concurrency: { type: 'string' },
+  retries: { type: 'string' },
+  'timeout-sec': { type: 'string' },
+  'max-findings': { type: 'string' },
+  'max-target-bytes': { type: 'string' },
+  bin: { type: 'string' },
   baseUrl: { type: 'string' },
   'base-url': { type: 'string' },
   'api-key': { type: 'string' },
@@ -196,6 +211,13 @@ Import & live validation
                   [--credentials-file path] [--webhook-url ..] [--dry-run] [--json]
   mvbounty browser <url> [--screenshot shot.png] [--json]
   mvbounty providers [--json]
+  mvbounty semgrep <dir> [--config p/security-audit,path] [--severity high] [--exclude pat]
+                         [--max-findings 100] [--max-target-bytes 1000000] [--timeout 120000]
+                         [--bin path] [--out file] [--json]
+  mvbounty nuclei <url...|targets.txt> [--program slug] [--templates path,...] [--severity high,critical]
+                  [--tags ..] [--exclude-tags ..] [--rate 5] [--concurrency 25] [--timeout-sec 10]
+                  [--timeout 180000] [--retries 0] [--header "X-Bug-Bounty: sierabl"] [--max-findings 100]
+                  [--bin path] [--out file] [--json]
   mvbounty ai <prompt...> [--system ".."] [--max-tokens 2048] [--temperature 0.2] [--json]
 
 MergeVet API (MERGEVET_BASE_URL, MERGEVET_API_KEY)
@@ -886,6 +908,14 @@ async function cmdMonitor(positionals, values) {
   if (values.json) console.log(JSON.stringify(diff, null, 2));
   else console.log(monitorReport(diff));
 }
+function extractMarkdownSection(markdown, heading) {
+  const re = new RegExp('^##\\s+' + heading + '\\s*$', 'im');
+  const match = re.exec(markdown);
+  if (!match) return '';
+  const rest = markdown.slice(match.index + match[0].length);
+  const next = rest.search(/^##\s+/m);
+  return (next === -1 ? rest : rest.slice(0, next)).trim();
+}
 
 function firstHeading(markdown) {
   const match = markdown.match(/^#\s+(.+)$/m);
@@ -904,6 +934,7 @@ function resolveSubmitCredentials(platform, values) {
       username: values.username ?? parsed.username ?? process.env.HACKERONE_API_USERNAME,
       token: values.token ?? parsed.token ?? process.env.HACKERONE_API_TOKEN,
       teamHandle: values['team-handle'] ?? parsed.teamHandle ?? process.env.HACKERONE_TEAM_HANDLE,
+      structuredScopeId: values['structured-scope-id'] ?? parsed.structuredScopeId,
     };
   }
   if (platform === 'bugcrowd') {
@@ -993,11 +1024,13 @@ async function cmdSubmit(positionals, values) {
       body: renderPlatformReport({ ...draft, program }, platform === 'webhook' ? 'markdown' : platform),
     };
   } else {
+    const impact = extractMarkdownSection(raw, 'Impact');
     report = {
       title: values.title ?? firstHeading(raw) ?? path.basename(file),
       program: values.program ?? '',
       asset: values.asset ?? '',
       severity: values.severity ?? 'Medium',
+      ...(impact ? { impact } : {}),
       body: raw,
     };
   }
@@ -1029,16 +1062,130 @@ async function cmdBrowser(positionals, values) {
   }
 }
 
+function splitList(value) {
+  if (value === undefined || value === null) return undefined;
+  const list = String(value).split(',').map((item) => item.trim()).filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+const SEMGREP_SEVERITY_MAP = {
+  critical: 'ERROR',
+  high: 'ERROR',
+  error: 'ERROR',
+  medium: 'WARNING',
+  moderate: 'WARNING',
+  warning: 'WARNING',
+  low: 'INFO',
+  info: 'INFO',
+  informational: 'INFO',
+};
+
+// Semgrep only accepts INFO/WARNING/ERROR; translate CLI-friendly names.
+function mapSemgrepSeverityList(value) {
+  const list = splitList(value);
+  if (!list) return undefined;
+  return list.map((item) => SEMGREP_SEVERITY_MAP[item.toLowerCase()] ?? item);
+}
+
 function cmdProviders(values) {
   const status = providerStatus(process.env);
+  const binaries = {
+    semgrep: semgrepInstalled({ bin: process.env.SEMGREP_BIN || 'semgrep' }),
+    nuclei: nucleiInstalled({ bin: process.env.NUCLEI_BIN || 'nuclei' }),
+  };
   if (values.json) {
-    console.log(JSON.stringify({ ...status, llm: { configured: isLlmConfigured(process.env), envVar: 'LLM_API_KEY', model: resolveLlmConfig(process.env).model } }, null, 2));
+    console.log(JSON.stringify({ ...status, binaries, llm: { configured: isLlmConfigured(process.env), envVar: 'LLM_API_KEY', model: resolveLlmConfig(process.env).model } }, null, 2));
   } else {
     for (const [name, info] of Object.entries(status)) {
       console.log(`${name.padEnd(10)} ${info.configured ? 'configured' : 'not configured'} (${info.envVar})`);
     }
     const llm = resolveLlmConfig(process.env);
     console.log(`${'llm'.padEnd(10)} ${isLlmConfigured(process.env) ? 'configured' : 'not configured'} (LLM_API_KEY, model=${llm.model})`);
+    console.log(`${'semgrep'.padEnd(10)} ${binaries.semgrep ? 'installed' : 'not installed'} (binary)`);
+    console.log(`${'nuclei'.padEnd(10)} ${binaries.nuclei ? 'installed' : 'not installed'} (binary)`);
+  }
+}
+
+function cmdSemgrep(positionals, values) {
+  const target = positionals[1];
+  if (!target) fail('usage: mvbounty semgrep <dir> [--config p/security-audit,path] [--severity high] [--exclude pat] [--out file] [--json]');
+  const result = scanWithSemgrep({
+    target,
+    bin: values.bin,
+    configs: splitList(values.config),
+    severity: mapSemgrepSeverityList(values.severity),
+    exclude: splitList(values.exclude),
+    maxTargetBytes: parseNumber(values['max-target-bytes'], undefined, '--max-target-bytes'),
+    maxFindings: parseNumber(values['max-findings'], undefined, '--max-findings'),
+    timeoutMs: parseNumber(values.timeout, 120000, '--timeout'),
+  });
+  if (values.out) {
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`semgrep: ${result.findings.length} findings, ${result.errors.length} errors (${result.durationMs}ms)`);
+    for (const f of result.findings) {
+      console.log(`  [${f.severity}] ${f.ruleId}  ${f.file}:${f.line}${f.endLine && f.endLine !== f.line ? `-${f.endLine}` : ''}`);
+      if (f.message) console.log(`    ${String(f.message).replace(/\s+/g, ' ').slice(0, 200)}`);
+    }
+    for (const e of result.errors.slice(0, 10)) console.log(`  error: ${typeof e === 'string' ? e : JSON.stringify(e).slice(0, 200)}`);
+  }
+}
+
+function cmdNuclei(positionals, values) {
+  const rawTargets = positionals.slice(1);
+  if (rawTargets.length === 0) fail('usage: mvbounty nuclei <url...|targets.txt> [--program slug] [--templates path] [--severity high,critical] [--header "X-Bug-Bounty: sierabl"] [--json]');
+  const program = values.program ? loadProgramArg(values.program) : undefined;
+  let targets = rawTargets;
+  let singleFile = rawTargets.length === 1 && fs.existsSync(rawTargets[0]) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(rawTargets[0]);
+  const inScope = (url) => {
+    try {
+      return matchScope(program, url).inScope;
+    } catch {
+      return false;
+    }
+  };
+  if (singleFile && program) {
+    targets = fs
+      .readFileSync(rawTargets[0], 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#') && inScope(line));
+    if (targets.length === 0) fail('no targets in scope for program ' + values.program);
+    singleFile = false;
+  } else if (!singleFile && program) {
+    targets = rawTargets.filter(inScope);
+    if (targets.length === 0) fail('no targets in scope for program ' + values.program);
+  }
+  const result = scanWithNuclei({
+    targets: singleFile ? rawTargets[0] : targets,
+    bin: values.bin,
+    program,
+    templates: splitList(values.templates),
+    severity: values.severity,
+    tags: splitList(values.tags),
+    excludeTags: splitList(values['exclude-tags']),
+    rateLimit: parseNumber(values.rate, 5, '--rate'),
+    concurrency: parseNumber(values.concurrency, undefined, '--concurrency'),
+    timeoutSec: parseNumber(values['timeout-sec'], 10, '--timeout-sec'),
+    retries: parseNumber(values.retries, 0, '--retries'),
+    header: values.header,
+    maxFindings: parseNumber(values['max-findings'], undefined, '--max-findings'),
+    timeoutMs: parseNumber(values.timeout, 180000, '--timeout'),
+  });
+  if (values.out) {
+    fs.mkdirSync(path.dirname(path.resolve(values.out)), { recursive: true });
+    fs.writeFileSync(values.out, JSON.stringify(result, null, 2));
+  }
+  if (values.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`nuclei: ${result.findings.length} findings, ${result.errors.length} errors (${result.durationMs}ms)`);
+    for (const f of result.findings) {
+      console.log(`  [${f.severity}] ${f.templateId}  ${f.matchedAt || f.host}${f.name ? `  — ${f.name}` : ''}`);
+    }
+    for (const e of result.errors.slice(0, 10)) console.log(`  error: ${typeof e === 'string' ? e : JSON.stringify(e).slice(0, 200)}`);
   }
 }
 
@@ -1319,6 +1466,10 @@ async function main(argv) {
       return cmdBrowser(positionals, values);
     case 'providers':
       return cmdProviders(values);
+    case 'semgrep':
+      return cmdSemgrep(positionals, values);
+    case 'nuclei':
+      return cmdNuclei(positionals, values);
     case 'ai':
       return cmdAi(positionals, values);
     case 'api':

@@ -72,7 +72,8 @@ test('renderPlatformReport renders hackerone and bugcrowd templates with all var
     assert.ok(markdown.includes('api.acme.test'));
     assert.ok(markdown.includes('8.8 (High)'));
     assert.ok(markdown.includes('CWE-639'));
-    assert.ok(markdown.includes('BUG-001, SEC-002'));
+    assert.ok(!markdown.includes('Bank patterns'));
+    assert.ok(!markdown.includes('Status:'));
     assert.ok(markdown.includes('Missing tenant check on invoice lookup.'));
     assert.ok(markdown.includes('1. Log in as user A'));
     assert.ok(markdown.includes('Cross-tenant data disclosure'));

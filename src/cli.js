@@ -19,6 +19,7 @@ import { runIdorCheck } from './idor.js';
 import { runRace } from './race.js';
 import { monitorReport, updateMonitor } from './monitor.js';
 import { PLATFORMS, parseCredentialText, submitReport } from './submit.js';
+import { formatPresubmitGate, runPresubmitGate } from './presubmit.js';
 import { isChromeAvailable, visitPage } from './browser.js';
 import { createProviders, providerStatus } from './providers/index.js';
 import { isInstalled as semgrepInstalled, scanWithSemgrep } from './providers/semgrep.js';
@@ -43,10 +44,18 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 function safeText(value) {
   return String(value ?? '').replace(CONTROL_CHARS, '?');
 }
+function sanitizeConsoleArg(arg) {
+  if (typeof arg === 'string') return safeText(arg);
+  if (Array.isArray(arg)) return arg.map(sanitizeConsoleArg);
+  if (arg && typeof arg === 'object' && Object.getPrototypeOf(arg) === Object.prototype) {
+    return Object.fromEntries(Object.entries(arg).map(([key, value]) => [key, sanitizeConsoleArg(value)]));
+  }
+  return arg;
+}
 const rawConsoleLog = console.log.bind(console);
 const rawConsoleError = console.error.bind(console);
-console.log = (...args) => rawConsoleLog(...args.map((arg) => (typeof arg === 'string' ? safeText(arg) : arg)));
-console.error = (...args) => rawConsoleError(...args.map((arg) => (typeof arg === 'string' ? safeText(arg) : arg)));
+console.log = (...args) => rawConsoleLog(...args.map(sanitizeConsoleArg));
+console.error = (...args) => rawConsoleError(...args.map(sanitizeConsoleArg));
 
 const OPTIONS = {
   bank: { type: 'string' },
@@ -111,6 +120,10 @@ const OPTIONS = {
   username: { type: 'string' },
   'webhook-url': { type: 'string' },
   'dry-run': { type: 'boolean', default: false },
+  'skip-gate': { type: 'boolean', default: false },
+  'skip-checks': { type: 'string' },
+  env: { type: 'string', multiple: true },
+  'env-file': { type: 'string', multiple: true },
   screenshot: { type: 'string' },
   system: { type: 'string' },
   'max-tokens': { type: 'string' },
@@ -200,15 +213,21 @@ Import & live validation
   mvbounty idor <config.json> [--json]
   mvbounty race <config.json> [--json]
   mvbounty poc <script-file|code> [--lang python] [--program <slug>] [--domain a.com,b.com]
-                    [--allow-internet] [--timeout 30000] [--out result.json] [--json]
+                    [--allow-internet] [--timeout 30000] [--env KEY=VALUE ..] [--env-file path ..]
+                    [--out result.json] [--json]
   mvbounty monitor <snapshot.json> <assets.json> [--json]
   mvbounty monitor watch <query...> [--name ..] [--top 10] [--json]   (Keenable live monitor)
   mvbounty monitor list [--status active] [--top 50] [--json]
   mvbounty monitor check <monitor-id> [--top 10] [--json]
   mvbounty monitor trigger <monitor-id> [--json]
+  mvbounty preflight <report.md|draft.json> --platform hackerone|bugcrowd|webhook
+                     [--program slug] [--team-handle ..] [--credentials-file path]
+                     [--structured-scope-id ..] [--online] [--provider auto|hackerone|keenable]
+                     [--corpus dir] [--top 5] [--threshold 0.3] [--skip-checks name,...] [--json]
   mvbounty submit <report.md|draft.json> --platform hackerone|bugcrowd|webhook
                   [--program slug] [--team-handle ..] [--username ..] [--token ..]
-                  [--credentials-file path] [--webhook-url ..] [--dry-run] [--json]
+                  [--credentials-file path] [--webhook-url ..] [--dry-run] [--force] [--skip-gate] [--json]
+                  (runs pre-submit gate: cleanliness, scope, dedupe, H1 eligibility)
   mvbounty browser <url> [--screenshot shot.png] [--json]
   mvbounty providers [--json]
   mvbounty semgrep <dir> [--config p/security-audit,path] [--severity high] [--exclude pat]
@@ -908,8 +927,25 @@ async function cmdMonitor(positionals, values) {
   if (values.json) console.log(JSON.stringify(diff, null, 2));
   else console.log(monitorReport(diff));
 }
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractMarkdownAsset(markdown) {
+  const section = extractMarkdownSection(markdown, 'Asset');
+  if (section) {
+    const firstLine = section.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+    if (firstLine) return firstLine;
+  }
+  const table = markdown.match(/^\|\s*\*\*Asset\*\*\s*\|\s*([^|]+?)\s*\|/im);
+  if (table) return table[1].trim();
+  const inline = markdown.match(/^(?:\s*[-*]\s*)?(?:\*\*Asset:?\*\*|Asset:)\s*(.+?)\s*$/im);
+  if (inline) return inline[1].trim();
+  return '';
+}
+
 function extractMarkdownSection(markdown, heading) {
-  const re = new RegExp('^##\\s+' + heading + '\\s*$', 'im');
+  const re = new RegExp('^##\\s+' + escapeRegExp(heading) + '\\s*$', 'im');
   const match = re.exec(markdown);
   if (!match) return '';
   const rest = markdown.slice(match.index + match[0].length);
@@ -920,6 +956,37 @@ function extractMarkdownSection(markdown, heading) {
 function firstHeading(markdown) {
   const match = markdown.match(/^#\s+(.+)$/m);
   return match ? match[1].trim() : '';
+}
+
+function parsePocEnvFile(file) {
+  if (!fs.existsSync(file)) fail(`env file not found: ${file}`);
+  const out = {};
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (key) out[key] = value;
+  }
+  return out;
+}
+
+function resolvePocEnv(values) {
+  const env = {};
+  for (const file of values['env-file'] ?? []) Object.assign(env, parsePocEnvFile(file));
+  for (const pair of values.env ?? []) {
+    const eq = String(pair).indexOf('=');
+    if (eq <= 0) fail(`invalid --env value (expected KEY=VALUE): ${pair}`);
+    const key = String(pair).slice(0, eq).trim();
+    if (!key) fail(`invalid --env value (expected KEY=VALUE): ${pair}`);
+    env[key] = String(pair).slice(eq + 1);
+  }
+  return env;
 }
 
 function resolveSubmitCredentials(platform, values) {
@@ -953,13 +1020,173 @@ function resolveSubmitCredentials(platform, values) {
   return {};
 }
 
+function loadReportForPlatform(file, platform, values = {}) {
+  const raw = fs.readFileSync(file, 'utf8');
+  if (file.endsWith('.json')) {
+    let draft;
+    try {
+      draft = JSON.parse(raw);
+    } catch (err) {
+      fail(`invalid JSON in ${file}: ${err.message}`);
+    }
+    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) fail(`invalid JSON report in ${file}: expected an object`);
+    const program = values.program ?? draft.program ?? '';
+    return {
+      ...draft,
+      program,
+      body: renderPlatformReport({ ...draft, program }, platform === 'webhook' ? 'markdown' : platform),
+    };
+  }
+  const impact = extractMarkdownSection(raw, 'Impact');
+  return {
+    title: values.title || firstHeading(raw) || path.basename(file),
+    program: values.program ?? '',
+    asset: values.asset || extractMarkdownAsset(raw) || '',
+    severity: values.severity ?? 'Medium',
+    ...(impact ? { impact } : {}),
+    body: raw,
+  };
+}
+
+function loadProgramForGate(values, report) {
+  const ref = values.program || report.program;
+  if (!ref) return undefined;
+  try {
+    return loadProgramArg(ref);
+  } catch {
+    // Submit also accepts an unsaved program handle (the team handle string).
+    return undefined;
+  }
+}
+
+function withHackerOneTeamHandle(credentials, program) {
+  if (credentials.teamHandle || !program?.url) return credentials;
+  try {
+    const parsed = new URL(program.url);
+    if (!/(^|\.)hackerone\.com$/i.test(parsed.hostname)) return credentials;
+    const handle = parsed.pathname.split('/').filter(Boolean)[0];
+    if (handle) return { ...credentials, teamHandle: handle };
+  } catch {
+    // Ignore malformed program URLs; the caller can still pass --team-handle.
+  }
+  return credentials;
+}
+
+function prepareSubmitContext(file, platform, values) {
+  const report = loadReportForPlatform(file, platform, values);
+  const program = loadProgramForGate(values, report);
+  let credentials = resolveSubmitCredentials(platform, values);
+  if (platform === 'hackerone') credentials = withHackerOneTeamHandle(credentials, program);
+  return { report, program, credentials };
+}
+
+function splitCheckNames(value) {
+  if (!value) return [];
+  return String(value).split(',').map((name) => name.trim()).filter(Boolean);
+}
+
+function loadCorpusWithPaths(target) {
+  const entries = [];
+  const loadFile = (file) => {
+    for (const entry of loadCorpus(file)) entries.push({ ...entry, sourcePath: path.resolve(file) });
+  };
+  const walk = (dir) => {
+    let items;
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) walk(full);
+      else if (item.isFile() && /\.(?:json|jsonl|md|markdown)$/i.test(item.name)) loadFile(full);
+    }
+  };
+  let stats;
+  try {
+    stats = fs.statSync(target);
+  } catch {
+    return entries;
+  }
+  if (stats.isDirectory()) walk(target);
+  else if (stats.isFile()) loadFile(target);
+  return entries;
+}
+
+function loadGateCorpus(values, reportFile, report) {
+  let corpus = [];
+  if (values.corpus) {
+    corpus = loadCorpusWithPaths(values.corpus);
+  } else {
+    for (const dir of ['reports', 'disclosures', 'corpus']) {
+      const full = path.join(REPO_ROOT, dir);
+      if (fs.existsSync(full)) corpus = corpus.concat(loadCorpusWithPaths(full));
+    }
+  }
+  const reportAbs = reportFile ? path.resolve(reportFile) : '';
+  const reportDir = reportAbs ? path.dirname(reportAbs) : '';
+  const reportBase = reportAbs ? path.basename(reportAbs).replace(/\.[^.]+$/, '') : '';
+  const reportTitle = report?.title ? String(report.title).trim() : '';
+  return corpus.filter((entry) => {
+    const entryPath = entry?.sourcePath ? path.resolve(String(entry.sourcePath)) : '';
+    if (entryPath && reportAbs && entryPath === reportAbs) return false;
+    // Also skip the rendered sibling (.md/.json) of the report being checked.
+    if (entryPath && reportDir && path.dirname(entryPath) === reportDir) {
+      const entryBase = path.basename(entryPath).replace(/\.[^.]+$/, '');
+      if (entryBase === reportBase) {
+        const entryTitle = entry?.title ? String(entry.title).trim() : '';
+        const entryId = entry?.id ? String(entry.id) : '';
+        const sameTitle = Boolean(reportTitle && entryTitle && entryTitle === reportTitle);
+        const sameId =
+          entryId === reportBase ||
+          entryId === `${reportBase}.md` ||
+          (report?.slug && (entryId === report.slug || entryId === `${report.slug}.md`));
+        if (sameTitle || sameId) return false;
+      }
+    }
+    return true;
+  });
+}
+
+async function evaluatePresubmitGate({ file, report, platform, values, credentials, program }) {
+  const skip = splitCheckNames(values['skip-checks']);
+  const providers = values.online ? loadProviders(values) : {};
+  return runPresubmitGate({
+    platform,
+    report,
+    credentials,
+    program,
+    corpus: skip.includes('duplicates') ? [] : loadGateCorpus(values, file, report),
+    online: Boolean(values.online) && !skip.includes('duplicates'),
+    provider: values.provider ?? 'auto',
+    keenable: providers.keenable,
+    limit: parseNumber(values.top, 5, '--top'),
+    threshold: parseNumber(values.threshold, 0.3, '--threshold'),
+    skip,
+  });
+}
+
+function printGateSummary(gate, { forced = false } = {}) {
+  const header = `pre-submit gate: ${gate.ok ? 'PASS' : forced ? 'PASS (forced)' : 'FAIL'} (${gate.summary.pass} pass, ${gate.summary.warn} warn, ${gate.summary.fail} fail, ${gate.summary.skip} skip)`;
+  if (!gate.ok || gate.summary.warn > 0) {
+    const lines = formatPresubmitGate(gate).split('\n');
+    lines[0] = header;
+    console.log(lines.join('\n'));
+    return;
+  }
+  console.log(header);
+}
+
 async function cmdPoc(positionals, values) {
   const target = positionals[1];
-  if (!target) fail('usage: mvbounty poc <script-file|code> [--lang python] [--program <slug>] [--domain a.com,b.com] [--allow-internet] [--timeout 30000] [--out result.json] [--json]');
+  if (!target) fail('usage: mvbounty poc <script-file|code> [--lang python] [--program <slug>] [--domain a.com,b.com] [--allow-internet] [--timeout 30000] [--env KEY=VALUE ..] [--env-file path ..] [--out result.json] [--json]');
   const providers = loadProviders(values);
   if (!providers.e2b) fail('E2B is not configured (E2B_API_KEY)');
   const program = values.program ? loadProgramArg(values.program) : undefined;
   const allowedDomains = String(values.domain ?? '').split(',').map((d) => d.trim()).filter(Boolean);
+  const envVars = resolvePocEnv(values);
   const options = {
     e2b: providers.e2b,
     language: values.lang ?? values.language,
@@ -967,6 +1194,7 @@ async function cmdPoc(positionals, values) {
     allowedDomains,
     allowInternet: values['allow-internet'],
     timeoutMs: parseNumber(values.timeout, 30000, '--timeout'),
+    ...(Object.keys(envVars).length > 0 ? { envVars } : {}),
   };
   const result = fs.existsSync(target)
     ? await runPocFile(target, options)
@@ -999,54 +1227,47 @@ async function cmdSubmit(positionals, values) {
   if (!file || !platform) fail('usage: mvbounty submit <report.md|draft.json> --platform hackerone|bugcrowd|webhook');
   if (!PLATFORMS.includes(platform)) fail(`unknown platform: ${platform} (expected ${PLATFORMS.join(', ')})`);
   if (!fs.existsSync(file)) fail(`file not found: ${file}`);
-  const raw = fs.readFileSync(file, 'utf8');
-  let report;
-  if (file.endsWith('.json')) {
-    let draft;
-    try {
-      draft = JSON.parse(raw);
-    } catch (err) {
-      fail(`invalid JSON in ${file}: ${err.message}`);
+  const { report, program, credentials } = prepareSubmitContext(file, platform, values);
+  let gate = null;
+  if (!values['skip-gate']) {
+    gate = await evaluatePresubmitGate({ file, report, platform, values, credentials, program });
+    if (!gate.ok && !values.force && !values['dry-run']) {
+      if (values.json) console.log(JSON.stringify({ ok: false, gate }, null, 2));
+      else console.log(formatPresubmitGate(gate));
+      fail(`pre-submit gate failed (${gate.summary.fail} fail); fix the report or pass --force / --skip-gate`);
     }
-    const program = values.program ?? draft.program ?? '';
-    report = {
-      title: draft.title,
-      program,
-      asset: draft.asset,
-      severity: draft.severity,
-      cvss: draft.cvss,
-      cwe: draft.cwe,
-      summary: draft.summary,
-      steps: draft.steps,
-      impact: draft.impact,
-      remediation: draft.remediation,
-      references: draft.references,
-      body: renderPlatformReport({ ...draft, program }, platform === 'webhook' ? 'markdown' : platform),
-    };
-  } else {
-    const impact = extractMarkdownSection(raw, 'Impact');
-    report = {
-      title: values.title ?? firstHeading(raw) ?? path.basename(file),
-      program: values.program ?? '',
-      asset: values.asset ?? '',
-      severity: values.severity ?? 'Medium',
-      ...(impact ? { impact } : {}),
-      body: raw,
-    };
+    if (!gate.ok && values['dry-run'] && !values.force) process.exitCode = 1;
   }
   const result = await submitReport({
     platform,
     report,
-    credentials: resolveSubmitCredentials(platform, values),
+    credentials,
     dryRun: values['dry-run'],
   });
-  if (values.json) console.log(JSON.stringify(result, null, 2));
-  else if (result.dryRun) {
+  if (values.json) {
+    console.log(JSON.stringify(gate ? { ...result, gate } : result, null, 2));
+    return;
+  }
+  if (gate) printGateSummary(gate, { forced: values.force });
+  if (result.dryRun) {
     console.log(`dry-run ${platform}: ${result.request.method} ${result.request.url}`);
     console.log(JSON.stringify(result.request.body, null, 2));
   } else {
     console.log(`submitted to ${platform}: HTTP ${result.status}${result.reportUrl ? `  ${result.reportUrl}` : ''}`);
   }
+}
+
+async function cmdPreflight(positionals, values) {
+  const file = positionals[1];
+  const platform = values.platform ?? 'hackerone';
+  if (!file) fail('usage: mvbounty preflight <report.md|draft.json> --platform hackerone|bugcrowd|webhook [--program slug] [--online] [--json]');
+  if (!PLATFORMS.includes(platform)) fail(`unknown platform: ${platform} (expected ${PLATFORMS.join(', ')})`);
+  if (!fs.existsSync(file)) fail(`file not found: ${file}`);
+  const { report, program, credentials } = prepareSubmitContext(file, platform, values);
+  const gate = await evaluatePresubmitGate({ file, report, platform, values, credentials, program });
+  if (values.json) console.log(JSON.stringify(gate, null, 2));
+  else console.log(formatPresubmitGate(gate));
+  if (!gate.ok) process.exitCode = 1;
 }
 
 async function cmdBrowser(positionals, values) {
@@ -1462,6 +1683,8 @@ async function main(argv) {
       return cmdMonitor(positionals, values);
     case 'submit':
       return cmdSubmit(positionals, values);
+    case 'preflight':
+      return cmdPreflight(positionals, values);
     case 'browser':
       return cmdBrowser(positionals, values);
     case 'providers':

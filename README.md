@@ -27,6 +27,14 @@ coverage − trap penalty), ported from `veriforgeai/sec-bank`. It loads both
 banks into one index (~1 s cold, cached under `data/.cache/`) and filters by
 bank, language, or category.
 
+Bundled pattern packs under `packs/` extend the banks: `java-dotnet-ruby.jsonl`
+(26 curated Java/.NET/Ruby patterns) and `claude-bughunter.jsonl` (572
+disclosed-report pattern blocks extracted from
+[elementalsouls/Claude-BugHunter](https://github.com/elementalsouls/Claude-BugHunter),
+covering 48 web vulnerability classes and 633 unique cited HackerOne reports).
+Regenerate the Claude-BugHunter pack from a source checkout with
+`node scripts/extract-claude-bughunter.mjs --source imports/claude-bughunter`.
+
 ## Commands
 
 ### Banks
@@ -66,6 +74,29 @@ template keeps `## Impact` for rendered reports; `hackerOneReportBody` strips
 that section from `vulnerability_information` before POSTing because HackerOne
 appends its own `## Impact` from the separate `impact` attribute (avoids
 duplicate sections).
+
+### Pre-submit quality gate
+
+```bash
+# standalone gate check (exit 1 on any fail)
+mvbounty preflight reports/idor-invoice.json --platform hackerone --program acme-cloud \
+  --team-handle acme --structured-scope-id 12345 --online
+mvbounty preflight reports/idor-invoice.md --platform bugcrowd --program acme-cloud --json
+
+# submit runs the gate automatically; --skip-gate bypasses it, --force submits despite fails
+mvbounty submit reports/idor-invoice.json --platform hackerone --team-handle acme --dry-run
+```
+
+The gate (`src/presubmit.js`) checks: cleanliness (no `Status: draft`,
+`Bank patterns`, `{{placeholder}}`, duplicate `## Impact`, missing title/impact;
+HackerOne title ≤ 150 chars), scope (program `programs/<slug>.json` in/out
+scope, including path-scoped GitHub source entries), duplicates (local reports
+corpus + optional `--online` HackerOne Hacktivity/Keenable search), and
+HackerOne `submission_eligibility` (identity verification, trial-report quota /
+signal requirement, required asset/weakness) via
+`GET /v1/hackers/programs/<handle>`. `--skip-checks cleanliness,duplicates`
+selects checks to skip. With `--dry-run`, gate failures still print the request
+body but set exit code 1.
 
 ### Triage bridge (finding → draft → ledger)
 
@@ -168,6 +199,8 @@ mvbounty monitor list
 mvbounty monitor check <monitor-id>
 mvbounty poc ./poc.py --program acme                    # E2B + scope-derived egress allowlist
 mvbounty poc ./poc.py --program acme --domain api.acme.test --allow-internet
+mvbounty poc ./poc.py --program acme --env-file poc.env   # authenticated web exploit (cookies/tokens in protected env file)
+mvbounty poc ./poc.py --program acme --env DEBUG=1        # non-sensitive ad-hoc env var
 mvbounty submit reports/idor-invoice.json --platform hackerone \
   --credentials-file "/path/to/hackerone-creds" --dry-run
 
@@ -237,11 +270,13 @@ src/race.js         concurrency race tester
 src/monitor.js      asset snapshots + diff
 src/crawl-auto.js   static crawl with Firecrawl fallback when thin
 src/poc.js          E2B PoC execution with program scope egress allowlist
+src/presubmit.js    pre-submit quality gate (cleanliness, scope, dedupe, H1 eligibility)
 src/submit.js       HackerOne / Bugcrowd / webhook submission API (dry-run)
 src/browser.js      headless Chrome via CDP (zero-dep)
-src/packs.js        loader for extra pattern packs (Java/C#/Ruby)
+src/packs.js        loader for extra pattern packs (Java/C#/Ruby + Claude-BugHunter)
 src/providers/      optional Firecrawl, Keenable, E2B, Semgrep, Nuclei adapters (HTTP + local-binary)
 src/runtime.js      program argument resolver
 src/cli.js          CLI entry point
-packs/              curated Java/.NET/Ruby pattern pack (jsonl)
+scripts/            data fetch + Claude-BugHunter pack extractor
+packs/              curated pattern packs (jsonl)
 ```

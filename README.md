@@ -34,6 +34,12 @@ bank, language, or category.
 - `mvbounty search <query...> [--bank bug|security] [--lang go] [--category xss] [--top 10] [--min-score 0.3] [--json]`
 - `mvbounty show <pattern-id> [--json]`
 - `mvbounty stats [--categories] [--json]`
+- `mvbounty scan <dir|file> [--lang go] [--category xss] [--bank bug|security|pack] [--top 25] [--per-file 3] [--min-score 0.25] [--max-files 300] [--exclude data,runbooks] [--out scan.json] [--json]`
+
+`scan` is the deterministic, no-LLM pre-pass over a repo: it chunks each code
+file into overlapping line windows, scores them against the curated banks with
+the hybrid embedding + keyword signal, and prints `file:line` candidates
+(`pattern id`, root cause, guard). Use it before `audit`/`prove`/`triage`.
 
 ### Programs (`programs/<slug>.json`)
 
@@ -56,6 +62,24 @@ node src/cli.js report render reports/idor-invoice.json --out reports/idor-invoi
 The template covers Summary, Root cause, Steps to reproduce, Evidence, Impact,
 Remediation, References, plus CVSS/CWE/metadata fields.
 
+### Triage bridge (finding → draft → ledger)
+
+```bash
+# MergeVet audit result (saved JSON) or a live job id -> draft JSON
+node src/cli.js triage reports/audit-result.json --finding 0 --program acme \
+  --out reports/idor.json --ai --ledger
+node src/cli.js report from-audit audit-2a86... --finding <finding-id> --program acme \
+  --out reports/idor.json --ai
+node src/cli.js ai triage reports/findings.json --finding <finding-id> --out reports/idor.json
+node src/cli.js ledger add --from-report reports/idor.json --status draft
+```
+
+`triage` deterministically builds a valid draft (title, asset, severity, CWE
+heuristic, steps, evidence block, pattern hints); `--ai` additionally asks the
+configured LLM (0G `deepseek-v4.1-flash-1214-abliterated`) for verdict,
+severity/CVSS/CWE, summary, steps, impact, root cause, remediation and a
+duplicate-check query. `--ledger` records the draft in `ledger.json`.
+
 ### Ledger (`ledger.json`)
 
 ```bash
@@ -64,6 +88,7 @@ node src/cli.js ledger add --program acme-cloud --title "IDOR in invoice API" \
 node src/cli.js ledger list
 node src/cli.js ledger set sub-... --status paid --bounty 500
 node src/cli.js ledger summary
+node src/cli.js ledger add --from-report reports/idor.json --status draft
 ```
 
 Statuses: `draft`, `submitted`, `triaged`, `duplicate`, `accepted`, `paid`, `rejected`.
@@ -123,15 +148,23 @@ mvbounty replay capture.har --program acme --out evidence/replay.md
 mvbounty recon subs acme.test
 mvbounty recon crawl https://app.acme.test --program acme --out recon/acme.json
 mvbounty recon crawl https://app.acme.test --provider firecrawl     # JS-heavy sites
+mvbounty recon crawl https://app.acme.test --provider auto          # static, Firecrawl fallback if thin
 mvbounty recon js bundle.js
 mvbounty recon openapi openapi.json
 mvbounty recon search "site:acme.test api docs" --provider keenable
 
-# Duplicate check, IDOR, race, monitor
-mvbounty dedupe reports/idor-invoice.json --corpus disclosures --online
+# Duplicate check, IDOR, race, monitor, sandbox PoC
+mvbounty dedupe reports/idor-invoice.json --corpus disclosures --online --provider auto
 mvbounty idor idor-config.json
 mvbounty race race-config.json
 mvbounty monitor snapshots/acme.json recon/acme.json
+mvbounty monitor watch "acme.test new subdomain" --name acme-assets     # Keenable live monitor
+mvbounty monitor list
+mvbounty monitor check <monitor-id>
+mvbounty poc ./poc.py --program acme                    # E2B + scope-derived egress allowlist
+mvbounty poc ./poc.py --program acme --domain api.acme.test --allow-internet
+mvbounty submit reports/idor-invoice.json --platform hackerone \
+  --credentials-file "/path/to/hackerone-creds" --dry-run
 
 # Browser (CDP, system Chrome) + providers status
 mvbounty browser https://app.acme.test --screenshot shot.png
@@ -172,6 +205,8 @@ npm test          # node --test (bank tests skip when data/ is missing)
 ```
 src/embed.js        deterministic hashing embedding + sparse cosine
 src/banks.js        load Bug/Security banks + packs, unified index, hybrid search
+src/scan.js         deterministic repo scan -> file:line bank candidates (no LLM)
+src/triage.js       MergeVet finding -> report draft -> LLM triage -> ledger input
 src/client.js       MergeVet REST client (fetch, no deps)
 src/programs.js     program scope store
 src/report.js       report templates + draft helpers (CVSS auto-score, platforms)
@@ -186,6 +221,8 @@ src/dedupe.js       local corpus similarity + Hacktivity best-effort + OSV wrapp
 src/idor.js         two-account IDOR/BOLA comparison
 src/race.js         concurrency race tester
 src/monitor.js      asset snapshots + diff
+src/crawl-auto.js   static crawl with Firecrawl fallback when thin
+src/poc.js          E2B PoC execution with program scope egress allowlist
 src/submit.js       HackerOne / Bugcrowd / webhook submission API (dry-run)
 src/browser.js      headless Chrome via CDP (zero-dep)
 src/packs.js        loader for extra pattern packs (Java/C#/Ruby)
